@@ -1,0 +1,29 @@
+[
+  {
+    "doc_id": "po-001",
+    "name": "采购订单202608241349",
+    "encoding": "126325483658",
+    "description": "A企业的钢铁基体采购的订单记录",
+    "object_type": "purchase_order",
+    "enterprise": "A企业",
+    "material": "钢铁基体"
+  },
+  {
+    "doc_id": "po-002",
+    "name": "采购订单202608241440",
+    "encoding": "126325485758",
+    "description": "B企业的黄铜基体采购的订单记录",
+    "object_type": "purchase_order",
+    "enterprise": "B企业",
+    "material": "黄铜基体"
+  },
+  {
+    "doc_id": "so-001",
+    "name": "供应订单202608241440",
+    "encoding": "126325485768",
+    "description": "A企业的钢铁基体供应的订单记录",
+    "object_type": "supply_order",
+    "enterprise": "A企业",
+    "material": "钢铁基体"
+  }
+]
