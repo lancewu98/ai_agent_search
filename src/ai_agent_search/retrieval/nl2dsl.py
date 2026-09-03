@@ -1,9 +1,9 @@
-import re
 from typing import Any
 
 from ai_agent_search.config import settings
 from ai_agent_search.core.models import SearchObjectType
 
+# NL2DSL 系统提示词：指导 LLM 将自然语言转为 ES DSL 查询体
 _NL2DSL_SYSTEM_PROMPT = """你是一个搜索查询语义解析引擎。将用户的自然语言查询转换为 Elasticsearch DSL 查询体。
 
 支持的搜索对象类型：
@@ -34,6 +34,7 @@ _NL2DSL_SYSTEM_PROMPT = """你是一个搜索查询语义解析引擎。将用�
 
 
 def _parse_object_type_from_query(query: str) -> list[SearchObjectType]:
+    """从查询文本中提取对象类型（LLM 失败时的 fallback 方案）。"""
     types: list[SearchObjectType] = []
     if "采购" in query:
         types.append(SearchObjectType.PURCHASE_ORDER)
@@ -43,6 +44,7 @@ def _parse_object_type_from_query(query: str) -> list[SearchObjectType]:
 
 
 def build_encoding_dsl(encoding: str) -> dict[str, Any]:
+    """构建编码精确匹配的 ES DSL。"""
     return {
         "query": {
             "term": {"encoding": encoding}
@@ -54,6 +56,7 @@ def build_keyword_dsl(
     query: str,
     object_types: list[SearchObjectType] | None = None,
 ) -> dict[str, Any]:
+    """构建关键词 multi_match + 可选对象类型过滤的 ES DSL。"""
     must_clauses: list[dict[str, Any]] = [
         {
             "multi_match": {
@@ -79,6 +82,10 @@ def build_keyword_dsl(
 
 
 async def nl_to_dsl(query: str) -> dict[str, Any] | None:
+    """
+    自然语言 → ES DSL 转换（LLM 调用）。
+    使用 JSON 输出格式约束模型返回，失败时自动 fallback 到本地关键词 DSL。
+    """
     from langchain_openai import ChatOpenAI
 
     llm = ChatOpenAI(
@@ -101,6 +108,7 @@ async def nl_to_dsl(query: str) -> dict[str, Any] | None:
         result = json.loads(response.content)
         return result
     except Exception:
+        # LLM 返回格式异常或解析失败 → 降级到本地关键词 DSL
         object_types = _parse_object_type_from_query(query)
         return {
             "dsl": build_keyword_dsl(query, object_types),

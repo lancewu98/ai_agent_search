@@ -1,5 +1,4 @@
 import asyncio
-from typing import Any
 
 from ai_agent_search.config import settings
 from ai_agent_search.core.models import RecallResult, SearchDocument, SearchObjectType
@@ -8,6 +7,7 @@ from ai_agent_search.retrieval.vector_recall import vector_recall
 
 
 def _deduplicate_documents(documents: list[SearchDocument]) -> list[SearchDocument]:
+    """按 doc_id 去重：重复文档取 max(score)，source 用 "+" 拼接标记多路命中。"""
     seen: dict[str, SearchDocument] = {}
     for doc in documents:
         if doc.doc_id not in seen:
@@ -20,6 +20,7 @@ def _deduplicate_documents(documents: list[SearchDocument]) -> list[SearchDocume
 
 
 def _merge_recall_results(results: list[RecallResult]) -> RecallResult:
+    """合并多路召回结果：拼接 → 去重 → 按 score 降序 → 截取 top_k_recall。"""
     all_documents: list[SearchDocument] = []
     total_hits = 0
 
@@ -42,6 +43,10 @@ async def parallel_recall(
     object_type: SearchObjectType | None = None,
     top_k: int | None = None,
 ) -> RecallResult:
+    """
+    并行召回入口：同时发起 keyword + vector 两路召回，合并去重后返回。
+    可通过 enable_parallel_recall 配置降级为串行执行。
+    """
     if settings.search.enable_parallel_recall:
         tasks = [
             keyword_recall(query, object_type, top_k),

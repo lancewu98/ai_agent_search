@@ -11,8 +11,13 @@ from ai_agent_search.agents.sub_agents.vertical_search_agent import vertical_sea
 
 
 def build_search_workflow() -> StateGraph:
+    """
+    构建搜索工作流 DAG 图：
+    START → auth → intent_recognition → (条件路由) → 4种搜索Agent → rag_answer → END
+    """
     workflow = StateGraph(SearchState)
 
+    # 注册所有节点
     workflow.add_node("auth", auth_agent)
     workflow.add_node("intent_recognition", intent_recognition_agent)
     workflow.add_node("encoding_search", encoding_search_agent)
@@ -21,8 +26,11 @@ def build_search_workflow() -> StateGraph:
     workflow.add_node("keyword_fallback", keyword_fallback_agent)
     workflow.add_node("rag_answer", rag_answer_generator)
 
+    # 固定边：START → auth → intent_recognition
     workflow.add_edge(START, "auth")
     workflow.add_edge("auth", "intent_recognition")
+
+    # 条件边：根据意图识别结果路由到不同搜索 Agent
     workflow.add_conditional_edges(
         "intent_recognition",
         dispatch_by_query_type,
@@ -34,6 +42,8 @@ def build_search_workflow() -> StateGraph:
             "end": END,
         },
     )
+
+    # 所有搜索 Agent 完成后统一进入 RAG 回答生成
     workflow.add_edge("encoding_search", "rag_answer")
     workflow.add_edge("vertical_search", "rag_answer")
     workflow.add_edge("natural_language_search", "rag_answer")
@@ -44,5 +54,6 @@ def build_search_workflow() -> StateGraph:
 
 
 def compile_workflow():
+    """编译工作流，返回可执行的 CompiledGraph。"""
     workflow = build_search_workflow()
     return workflow.compile()

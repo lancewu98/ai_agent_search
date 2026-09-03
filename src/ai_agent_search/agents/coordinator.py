@@ -4,6 +4,7 @@ from ai_agent_search.rag.rag_generator import generate_rag_answer
 
 
 async def rag_answer_generator(state: SearchState) -> dict:
+    """RAG 回答生成节点：有文档时调用 LLM 生成答案，无文档时返回兜底文本（省一次 LLM 调用）。"""
     query = state["query"]
     documents = state.get("final_documents", [])
 
@@ -17,6 +18,10 @@ async def rag_answer_generator(state: SearchState) -> dict:
 
 
 def dispatch_by_query_type(state: SearchState) -> str:
+    """
+    条件路由函数：根据 query_type 将请求分发到对应的搜索 Agent。
+    鉴权未通过时直接走 END。
+    """
     query_type = state.get("query_type", QueryType.KEYWORD_FALLBACK)
 
     if not state.get("auth_passed", False):

@@ -4,6 +4,7 @@ from ai_agent_search.core.models import SearchDocument, SearchObjectType
 
 
 def parse_es_hits(hits: list[dict[str, Any]], source: str) -> list[SearchDocument]:
+    """将 ES 返回的 hits 数组统一转换为 SearchDocument 列表。"""
     documents = []
     for hit in hits:
         src = hit["_source"]

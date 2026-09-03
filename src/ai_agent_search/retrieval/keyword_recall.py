@@ -11,6 +11,10 @@ async def keyword_recall(
     object_type: SearchObjectType | None = None,
     top_k: int | None = None,
 ) -> RecallResult:
+    """
+    关键词倒排召回：使用 ES multi_match 在 name/description/encoding 字段做 BM25 检索。
+    可附加 object_type term 过滤条件。
+    """
     top_k = top_k or settings.search.top_k_recall
     index = f"{settings.elasticsearch.index_prefix}_*"
 

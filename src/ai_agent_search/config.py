@@ -8,6 +8,7 @@ load_dotenv()
 
 @dataclass
 class ElasticsearchConfig:
+    """Elasticsearch 连接与索引配置。"""
     hosts: list[str] = field(default_factory=lambda: ["http://localhost:9200"])
     username: str = field(default_factory=lambda: os.getenv("ES_USERNAME", "elastic"))
     password: str = field(default_factory=lambda: os.getenv("ES_PASSWORD", "changeme"))
@@ -16,6 +17,7 @@ class ElasticsearchConfig:
 
 @dataclass
 class EmbeddingConfig:
+    """向量嵌入模型配置（sentence-transformers）。"""
     model_name: str = "shibing624/text2vec-base-chinese"
     device: str = "cpu"
     normalize_embeddings: bool = True
@@ -23,6 +25,7 @@ class EmbeddingConfig:
 
 @dataclass
 class LLMConfig:
+    """大语言模型接入配置（OpenAI 兼容接口）。"""
     model: str = field(default_factory=lambda: os.getenv("LLM_MODEL", "qwen-max"))
     api_key: str = field(default_factory=lambda: os.getenv("OPENAI_API_KEY", ""))
     base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", ""))
@@ -32,6 +35,7 @@ class LLMConfig:
 
 @dataclass
 class CacheConfig:
+    """意图缓存配置，支持内存 / Redis 两种后端。"""
     backend: str = "memory"
     redis_host: str = "localhost"
     redis_port: int = 6379
@@ -40,6 +44,7 @@ class CacheConfig:
 
 @dataclass
 class SearchConfig:
+    """搜索策略参数：召回数、重排数、向量阈值等。"""
     top_k_recall: int = 50
     top_k_rerank: int = 10
     vector_similarity_threshold: float = 0.5
@@ -48,6 +53,7 @@ class SearchConfig:
 
 @dataclass
 class Settings:
+    """全局配置聚合，各子配置独立 dataclass，便于扩展。"""
     elasticsearch: ElasticsearchConfig = field(default_factory=ElasticsearchConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
@@ -55,4 +61,5 @@ class Settings:
     search: SearchConfig = field(default_factory=SearchConfig)
 
 
+# 模块级单例，应用启动时加载一次即可
 settings = Settings()

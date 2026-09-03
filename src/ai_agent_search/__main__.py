@@ -7,6 +7,7 @@ from ai_agent_search.retrieval.es_client import close_es_client
 
 
 async def run_cli(query: str, user_id: str = "cli-user", session_id: str = "cli-session") -> None:
+    """CLI 模式下执行一次搜索：构建工作流 → 执行 → 打印结果 → 关闭 ES 连接。"""
     workflow = compile_workflow()
 
     initial_state = build_initial_state(query=query, user_id=user_id, session_id=session_id)
@@ -17,6 +18,7 @@ async def run_cli(query: str, user_id: str = "cli-user", session_id: str = "cli-
 
     final_state = await workflow.ainvoke(initial_state)
 
+    # 显式关闭 ES 客户端，避免 Unclosed client session 警告
     await close_es_client()
 
     print(f"\nQuery Type: {final_state.get('query_type', 'unknown')}")
@@ -24,7 +26,7 @@ async def run_cli(query: str, user_id: str = "cli-user", session_id: str = "cli-
 
     intents = final_state.get("intents", [])
     if intents:
-        print(f"\nIntents:")
+        print("\nIntents:")
         for intent in intents:
             print(f"  - {intent.intent_type.value}: {intent.slots}")
 
@@ -44,6 +46,7 @@ async def run_cli(query: str, user_id: str = "cli-user", session_id: str = "cli-
 
 
 def main():
+    """CLI 入口：解析命令行参数中的查询串，交由 run_cli 异步执行。"""
     if len(sys.argv) < 2:
         print("Usage: python -m ai_agent_search <query>")
         print("\nExample:")

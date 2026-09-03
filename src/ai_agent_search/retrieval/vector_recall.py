@@ -12,9 +12,14 @@ async def vector_recall(
     object_type: SearchObjectType | None = None,
     top_k: int | None = None,
 ) -> RecallResult:
+    """
+    向量语义召回：将查询编码为向量后，用 ES KNN 在 embedding 字段做近似最近邻检索。
+    num_candidates = 10x k，在 HNSW 精度与速度之间取折中。
+    """
     top_k = top_k or settings.search.top_k_recall
     index = f"{settings.elasticsearch.index_prefix}_*"
 
+    # 将查询文本编码为向量
     query_vector = encode_query(query).tolist()
 
     filter_clauses: list[dict[str, Any]] = []

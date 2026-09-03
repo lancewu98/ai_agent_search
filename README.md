@@ -1,9 +1,9 @@
 # ai-agent-search — 基于 LangGraph 的企业级 AI 智能搜索 Agent 平台
 
-> Java 开发者视角：可以把 ai-agent-search 理解为一个**编排化的微服务搜索引擎**。
-> 整个系统相当于把「权限校验 → 意图识别 → 路由分发 → 多路召回 → 重排序 → RAG 回答」这条传统搜索链路里的每个步骤，
-> 都做成了可插拔的 **Agent 节点**，由 LangGraph（类似工作流引擎 / Saga 协调器）按 DAG 图调度执行，
-> 再通过 Elasticsearch（类似带向量索引的 MySQL + 全文索引）落地存储与检索。
+> 可以把 ai-agent-search 理解为一个**编排化的微服务搜索引擎**。
+> 整个系统把「权限校验 → 意图识别 → 路由分发 → 多路召回 → 重排序 → RAG 回答」这条搜索链路里的每个步骤，
+> 都做成了可插拔的 **Agent 节点**，由 LangGraph 按 DAG 图调度执行，
+> 再通过 Elasticsearch（倒排索引 + 向量索引）落地存储与检索。
 
 ---
 
@@ -59,18 +59,18 @@ ai-agent-search 是一套面向企业采购/供应订单场景的 **多模态智
 
 ## 2. 技术栈
 
-| 分类 | 技术选型 | 对应 Java 类比 |
-|---|---|---|
-| 工作流编排 | **LangGraph 0.2+** | 类似 Camunda / Activiti 工作流引擎 + Saga 编排器 |
-| 大模型接入 | **LangChain + langchain-openai** | 类似 OpenAI Java SDK + 策略模式封装 |
-| 向量嵌入 | **sentence-transformers (text2vec-base-chinese)** | 类似 HuggingFace Transformers Java 绑定 |
-| 检索引擎 | **Elasticsearch 8.x**（混合搜索：倒排 + KNN 向量） | 类似 MySQL + Lucene + 向量插件 (如 Milvus) 合体 |
-| 重排序 | **rank-bm25 + jieba** | 类似自定义 QueryRescorer 插件 |
-| 中文分词 | **jieba 0.42+** (本地重排) / IK Analyzer (ES 索引层) | 类似 HanLP / IK Analyzer |
-| API 服务 | **FastAPI + uvicorn** | 类似 Spring Boot WebFlux + Netty |
-| 数据校验 | **Pydantic 2.0+** | 类似 Jakarta Bean Validation (JSR 380) |
-| 配置管理 | **pydantic-settings + dotenv** | 类似 `@ConfigurationProperties` + `application.yml` |
-| 设置分发 | **MCP (Model Context Protocol)** | 类似 SPI 可插拔外部服务发现框架 |
+| 分类 | 技术选型 |
+|---|---|
+| 工作流编排 | **LangGraph 0.2+** |
+| 大模型接入 | **LangChain + langchain-openai** |
+| 向量嵌入 | **sentence-transformers (text2vec-base-chinese)** |
+| 检索引擎 | **Elasticsearch 8.x**（混合搜索：倒排 + KNN 向量） |
+| 重排序 | **rank-bm25 + jieba** |
+| 中文分词 | **jieba 0.42+** (本地重排) / IK Analyzer (ES 索引层) |
+| API 服务 | **FastAPI + uvicorn** |
+| 数据校验 | **Pydantic 2.0+** |
+| 配置管理 | **pydantic-settings + dotenv** |
+| 工具扩展 | **MCP (Model Context Protocol)** |
 
 Python 最低版本：**3.11+**（用到了 `TypedDict total=False`、`str | None` 等新式类型语法）。
 
@@ -92,7 +92,7 @@ ai-agent-search/
 │   ├── main.py                         # FastAPI 入口：uvicorn ai_agent_search.main:app
 │   ├── config.py                       # 全局 Settings (ES / LLM / Embedding / Search ...)
 │   │
-│   ├── core/                           # 📦 领域模型层（类似 Java domain 层）
+│   ├── core/                           # 📦 领域模型层
 │   │   └── models.py                   #   QueryType / SearchObjectType / SearchDocument / Intent / Request / Response
 │   │
 │   ├── agents/                         # 🧠 工作流层（LangGraph 编排的核心）
@@ -107,7 +107,7 @@ ai-agent-search/
 │   │       ├── natural_language_agent.py   # 自然语言 DSL + BM25 检索
 │   │       └── keyword_fallback_agent.py   # 关键词+向量并行召回+重排
 │   │
-│   ├── retrieval/                      # 🔍 检索层（类似 Java DAO/Repository 层）
+│   ├── retrieval/                      # 🔍 检索层（数据访问 / 召回封装）
 │   │   ├── __init__.py                 #   parse_es_hits() 公共函数：ES Hits → SearchDocument 列表
 │   │   ├── es_client.py                #   AsyncElasticsearch 单例 + search/close 封装
 │   │   ├── keyword_recall.py           #   multi_match 关键词召回
@@ -176,9 +176,9 @@ ai-agent-search/
                     └──────┘
 ```
 
-LangGraph 相比传统 if-else 链路的优势（类比 Java）：
-- **状态统一**：所有节点共享一个 `SearchState` TypedDict，类似把 `HttpServletRequest` + 业务 Context 合并成一个可序列化 DTO，每个节点只写自己关心的字段；
-- **可观测**：天然支持 LangSmith Tracing，每个节点的输入/输出都可追踪，等价于给每条链路都加了 Zipkin/Micrometer 埋点；
+LangGraph 相比传统 if-else 链路的优势：
+- **状态统一**：所有节点共享一个 `SearchState` TypedDict，每个节点只写自己关心的字段，无需层层透传参数；
+- **可观测**：天然支持 LangSmith Tracing，每个节点的输入/输出都可追踪，方便定位链路问题；
 - **可扩展**：加新的查询类型 = 新建一个 sub_agent 文件 + 在 dispatch map 加一行，不需要改 if-else 主干。
 
 ### 4.2 搜索请求类型与路由策略
@@ -191,8 +191,6 @@ LangGraph 相比传统 if-else 链路的优势（类比 Java）：
 | 2️⃣ | `VERTICAL_SEARCH` | 命中「采购/采购订单」或「供应/供应订单」关键词 **且** 不含自然语言疑问词 | `vertical_search_agent`：定向索引 `ai_agent_search_{purchase_order/supply_order}` + bool filter |
 | 3️⃣ | `NATURAL_LANGUAGE` | 含「查询/搜索/显示/是什么/有哪些」等自然语言触发词 | `natural_language_agent`：首选 LLM 生成 DSL，失败回退 multi_match |
 | 4️⃣ 兜底 | `KEYWORD_FALLBACK` | 以上都不满足 | `keyword_fallback_agent`：关键词 + 向量**并行召回** → 合并 → BM25 重排 |
-
-> 类比 Java：这相当于 `HandlerInterceptor` 链或 `@Order` 策略链，只是把策略做成了 LangGraph 里的条件边。
 
 ### 4.3 多路召回 + 重排序
 
@@ -227,7 +225,7 @@ ai-agent-search 用经典「**粗排 → 精排**」两阶段：
 
 ### 5.1 数据模型 (core/models)
 
-定义在 [models.py](src/ai_agent_search/core/models.py)，全部是 Pydantic BaseModel（类比 Java 的 DTO + @Valid 注解）。
+定义在 [models.py](src/ai_agent_search/core/models.py)，全部是 Pydantic BaseModel（自带字段类型校验与序列化能力）。
 
 #### 枚举类
 
@@ -278,8 +276,6 @@ SearchState:
 └── RAG 节点产出
     └── answer: str                   # 自然语言回答
 ```
-
-> Java 类比：这相当于一个 Spring Web 请求的 `RequestAttributes` + Handler 之间透传的 DTO 合集，但用 TypedDict 保证了字段有类型，同时又不用 `new` 出来（符合 Python 习惯）。
 
 ### 5.3 Agent 子模块
 
@@ -359,8 +355,6 @@ knn:
 - **System Prompt** 里把 2 种对象类型、6 个字段、DSL 规则（match/match_phrase/term/bool...）列清楚，要求返回 JSON；
 - 请求时指定 `model_kwargs={"response_format": {"type": "json_object"}}`，让模型强制输出合法 JSON；
 - **Fallback 保护**：如果 LLM 返回格式炸了/调用失败，`except` 里直接走正则 `_parse_object_type_from_query()` + 本地 `build_keyword_dsl()`，保证链路永不中断。
-
-> 类比 Java：这就像在策略模式里，LLM 是「首选高级策略」，而 `build_keyword_dsl` 是「default 保底策略」，外面永远有 try-catch 保证降级。
 
 ### 5.5 向量嵌入 (embeddings)
 
