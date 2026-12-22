@@ -17,15 +17,16 @@ async def rag_answer_generator(state: SearchState) -> dict:
     return {"answer": answer}
 
 
-def dispatch_by_query_type(state: SearchState) -> str:
-    """
-    条件路由函数：根据 query_type 将请求分发到对应的搜索 Agent。
-    鉴权未通过时直接走 END。
-    """
-    query_type = state.get("query_type", QueryType.KEYWORD_FALLBACK)
-
+def route_after_auth(state: SearchState) -> str:
+    """鉴权后条件路由：未通过直接结束，通过后进入意图识别。"""
     if not state.get("auth_passed", False):
         return "end"
+    return "intent_recognition"
+
+
+def dispatch_by_query_type(state: SearchState) -> str:
+    """条件路由函数：根据 query_type 将请求分发到对应的搜索 Agent。"""
+    query_type = state.get("query_type", QueryType.KEYWORD_FALLBACK)
 
     mapping = {
         QueryType.ENCODING: "encoding_search",

@@ -82,7 +82,7 @@ ai_agent_search/
 │   ├── agents/
 │   │   ├── state.py                       # SearchState 共享工作流状态
 │   │   ├── graph.py                       # 构建并编译 LangGraph 工作流
-│   │   ├── coordinator.py                 # 条件路由与 RAG 节点
+│   │   ├── coordinator.py                 # 鉴权/查询条件路由与 RAG 节点
 │   │   └── sub_agents/
 │   │       ├── auth_agent.py              # 鉴权占位节点
 │   │       ├── intent_recognition_agent.py
@@ -102,20 +102,22 @@ ai_agent_search/
 │   ├── cache/intent_cache.py              # 内存意图缓存
 │   ├── data/index_data.py                 # 示例数据向量化与入库
 │   └── mcp/mcp_tools.py                   # MCP 外部工具管理
-└── tests/test_intent_recognition.py       # 意图识别测试
+└── tests/
+    ├── test_intent_recognition.py         # 意图识别测试
+    └── test_auth_routing.py               # 鉴权短路路由测试
 ```
 
 ## 5. 工作流与 Agent 协作
 
-### 5.1 工作流 DAG（当前实现）
+### 5.1 工作流 DAG
 
 工作流定义在 [graph.py](src/ai_agent_search/agents/graph.py)，核心结构如下：
 
 ```mermaid
 flowchart TD
-    START --> AUTH["auth：鉴权占位"]
-    AUTH --> INTENT["intent_recognition：意图识别"]
-    INTENT -->|"auth_passed=false"| END_NODE["END"]
+    START --> AUTH["auth：鉴权"]
+    AUTH -->|"auth_passed=false"| END_NODE["END"]
+    AUTH -->|"auth_passed=true"| INTENT["intent_recognition：意图识别"]
     INTENT -->|"ENCODING"| ENCODING["encoding_search：编码精确搜索"]
     INTENT -->|"VERTICAL_SEARCH"| VERTICAL["vertical_search：垂直条件搜索"]
     INTENT -->|"NATURAL_LANGUAGE"| NL["natural_language_search：自然语言搜索"]
@@ -127,34 +129,11 @@ flowchart TD
     RAG --> END_NODE
 ```
 
-所有搜索分支共享固定入口和出口：`START → auth → intent_recognition → 四选一搜索 → rag_answer → END`。当前 `auth` 是恒通过的占位实现，鉴权结果仍由意图识别后的条件路由函数检查。
+所有请求先进入 `auth` 节点，再由 `route_after_auth` 执行条件路由：`auth_passed=false` 时直接进入 `END`，`auth_passed=true` 时才进入 `intent_recognition`。这样鉴权失败的请求不会执行意图识别、缓存读写或后续模型调用。
 
-#### 鉴权短路设计建议
+鉴权通过后再由 `dispatch_by_query_type` 根据 `query_type` 分发到四个搜索节点。鉴权判断与查询类型判断已经拆开，分别位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py) 的 `route_after_auth` 和 `dispatch_by_query_type` 中。
 
-接入真实鉴权后，推荐把鉴权失败判断前移到 `auth` 节点之后，让失败请求直接进入 `END`，避免继续执行意图识别、缓存读写或后续模型调用：
-
-```python
-def route_after_auth(state: SearchState) -> str:
-    if state.get("auth_passed", False):
-        return "intent_recognition"
-    return "end"
-```
-
-对应的图边应改成：
-
-```python
-workflow.add_edge(START, "auth")
-workflow.add_conditional_edges(
-    "auth",
-    route_after_auth,
-    {
-        "intent_recognition": "intent_recognition",
-        "end": END,
-    },
-)
-```
-
-这样 `route_after_auth` 负责鉴权短路，`dispatch_by_query_type` 负责按查询类型分发，职责更清晰。当前代码尚未应用这项调整，因此上方 DAG 仍展示现有实现。
+当前 `auth` 节点仍是恒通过的占位实现，但鉴权短路结构已经生效；后续接入 SSO 或权限中心时，只需在鉴权失败时返回 `auth_passed=False`。
 
 LangGraph 的价值主要有三点：
 
@@ -194,13 +173,13 @@ LangGraph 的价值主要有三点：
 | `查询A企业的采购订单` | 自然语言搜索 | 命中“查询”，同时保留“采购”对象类型过滤 |
 | `1440 基体` | 关键词兜底 | 未命中编码、垂直关键词或自然语言触发词 |
 
-路由函数 `dispatch_by_query_type` 位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py)。当前实现中它先检查 `auth_passed`，再根据 `query_type` 选择对应的搜索节点；推荐的鉴权短路调整见 5.1 节。
+路由函数 `dispatch_by_query_type` 位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py)，只根据 `query_type` 选择对应的搜索节点。鉴权失败由 `auth` 后的 `route_after_auth` 提前拦截，不再进入意图识别和查询类型路由。
 
 ### 5.4 节点协作关系
 
 | 节点 | 读取 | 写入 | 下一节点 |
 |---|---|---|---|
-| `auth` | 请求上下文 | `auth_passed=True` | 意图识别 |
+| `auth` | 请求上下文 | `auth_passed` | 条件路由：失败进入 `END`，通过后进入意图识别 |
 | `intent_recognition` | `query`、用户和会话信息 | `query_type`、`intents`、对象类型 | 条件路由 |
 | `encoding_search` | 识别出的编码 | 最多 1 条精确匹配订单 | RAG |
 | `vertical_search` | 对象类型、关键词、分页信息 | 对应子索引中的订单 | RAG |
@@ -475,7 +454,7 @@ curl -X POST http://localhost:8000/search \
 
 | 步骤 | 节点 | 执行内容 | 主要产出 |
 |---|---|---|---|
-| 1 | `auth` | 当前鉴权为占位实现，直接通过 | `auth_passed=True` |
+| 1 | `auth` | 当前鉴权为占位实现，直接通过；`route_after_auth` 随后路由到意图识别 | `auth_passed=True` |
 | 2 | `intent_recognition` | 命中“查询”触发自然语言搜索，同时识别“采购”对象类型 | `query_type=NATURAL_LANGUAGE`、`object_types=[PURCHASE_ORDER]` |
 | 3 | `dispatch_by_query_type` | 条件路由到自然语言搜索节点 | 无 |
 | 4 | `natural_language_agent` | 调用 LLM 生成 ES DSL；追加对象类型过滤；搜索 `ai_agent_search_*` | `candidate_documents`、`final_documents`、`total` |
@@ -506,7 +485,7 @@ curl -X POST http://localhost:8000/search \
 
 阅读或运行当前版本时，需要留意以下实现细节：
 
-- 鉴权节点恒返回通过，尚未接入 SSO 或权限中心；当前鉴权短路位于意图识别后的 `dispatch_by_query_type` 中。接入真实鉴权后，建议按 5.1 节把判断前移到 `auth` 后的条件边。
+- 鉴权节点仍为占位实现，恒返回通过；工作流已经在 `auth` 后通过 `route_after_auth` 实现短路，真实鉴权失败时会直接进入 `END`，不会执行意图识别。
 - 对 HTTP 入口，认证失败应在 FastAPI 依赖或网关层返回 `401/403`；图内 `auth` 节点适合作为工作流内部的权限校验或统一兜底。不要直接信任请求体中的 `user_id`。
 - 意图识别完全依靠规则，不调用大模型。
 - RAG 节点不改变排序结果；只要存在最终文档，当前流程就会调用大模型生成回答。
