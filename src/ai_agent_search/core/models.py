@@ -1,34 +1,18 @@
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 
-class QueryType(str, Enum):
-    """搜索请求的路由类型，决定走哪条 Agent 分支。"""
-    ENCODING = "encoding"
-    VERTICAL_SEARCH = "vertical_search"
-    NATURAL_LANGUAGE = "natural_language"
-    KEYWORD_FALLBACK = "keyword_fallback"
-
-
 class SearchObjectType(str, Enum):
-    """业务搜索对象类型，对应 ES 子索引维度。"""
+    """业务搜索对象类型。"""
     PURCHASE_ORDER = "purchase_order"
     SUPPLY_ORDER = "supply_order"
     UNKNOWN = "unknown"
 
 
-class IntentType(str, Enum):
-    """意图识别结果类型，由 intent_recognition_agent 产出。"""
-    QUERY_BY_ENCODING = "query_by_encoding"
-    QUERY_BY_CONDITION = "query_by_condition"
-    QUERY_BY_NATURAL_LANGUAGE = "query_by_natural_language"
-    MULTI_INTENT = "multi_intent"
-
-
 class SearchDocument(BaseModel):
-    """搜索命中的单条文档实体，贯穿整个搜索链路。"""
+    """搜索命中的单条订单文档。"""
     doc_id: str
     name: str
     encoding: str
@@ -37,14 +21,6 @@ class SearchDocument(BaseModel):
     score: float = 0.0
     source: str = ""
     metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class SearchIntent(BaseModel):
-    """意图识别的槽位结构，包含意图类型、目标对象和提取的槽位信息。"""
-    intent_type: IntentType
-    search_object: SearchObjectType = SearchObjectType.UNKNOWN
-    slots: dict[str, Any] = Field(default_factory=dict)
-    raw_query: str = ""
 
 
 class RecallResult(BaseModel):
@@ -56,22 +32,41 @@ class RecallResult(BaseModel):
 
 class SearchRequest(BaseModel):
     """HTTP 搜索请求入参（FastAPI 端点）。"""
-    query: str
+    query: str = Field(min_length=1)
+    user_id: str = "demo-user"
+    session_id: str = "demo-session"
+
+
+class ResumeRequest(BaseModel):
+    """人工确认导出信息后恢复 Agent 的请求参数。"""
     user_id: str
     session_id: str
-    page: int = 1
-    page_size: int = 10
-    filters: dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool
+    destination: str = ""
+    comment: str = ""
+
+
+class ToolTrace(BaseModel):
+    """一次工具调用及其结果摘要。"""
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    result_preview: str = ""
+
+
+class HumanPrompt(BaseModel):
+    """HITL 暂停时展示给用户的确认内容。"""
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    message: str = ""
 
 
 class SearchResponse(BaseModel):
-    """HTTP 搜索响应体，包含路由类型、意图、文档列表和 RAG 回答。"""
+    """Agent 查询响应，包含回答、文档证据、工具轨迹和待用户确认信息。"""
     query: str
-    query_type: QueryType
-    intents: list[SearchIntent] = Field(default_factory=list)
+    session_id: str
+    status: Literal["completed", "waiting_user"] = "completed"
+    answer: str = ""
     documents: list[SearchDocument] = Field(default_factory=list)
     total: int = 0
-    page: int = 1
-    page_size: int = 10
-    answer: str = ""
-    cache_hit: bool = False
+    tool_calls: list[ToolTrace] = Field(default_factory=list)
+    human_prompt: HumanPrompt | None = None

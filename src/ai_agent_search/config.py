@@ -34,21 +34,25 @@ class LLMConfig:
 
 
 @dataclass
-class CacheConfig:
-    """意图缓存配置，支持内存 / Redis 两种后端。"""
-    backend: str = "memory"
-    redis_host: str = "localhost"
-    redis_port: int = 6379
-    ttl_seconds: int = 300
+class SearchConfig:
+    """搜索策略参数：粗排召回数、精排数量和是否并行召回。"""
+    top_k_recall: int = 30
+    top_k_rerank: int = 8
+    enable_parallel_recall: bool = True
 
 
 @dataclass
-class SearchConfig:
-    """搜索策略参数：召回数、重排数、向量阈值等。"""
-    top_k_recall: int = 50
-    top_k_rerank: int = 10
-    vector_similarity_threshold: float = 0.5
-    enable_parallel_recall: bool = True
+class AgentConfig:
+    """Agent 循环、上下文长度和工具调用预算。"""
+    max_iterations: int = 4
+    max_history_messages: int = 20
+
+
+@dataclass
+class ExportConfig:
+    """只读项目中的导出文件配置；导出目录之外不允许写入。"""
+    root_dir: str = field(default_factory=lambda: os.getenv("EXPORT_ROOT", "exports"))
+    max_rows: int = 100
 
 
 @dataclass
@@ -57,8 +61,9 @@ class Settings:
     elasticsearch: ElasticsearchConfig = field(default_factory=ElasticsearchConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
-    cache: CacheConfig = field(default_factory=CacheConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    export: ExportConfig = field(default_factory=ExportConfig)
 
 
 # 模块级单例，应用启动时加载一次即可

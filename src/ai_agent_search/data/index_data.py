@@ -39,9 +39,9 @@ async def index_sample_data(data_path: str | None = None) -> None:
         mappings={
             "properties": {
                 "doc_id": {"type": "keyword"},
-                "name": {"type": "text", "analyzer": "ik_max_word"},
+                "name": {"type": "text"},
                 "encoding": {"type": "keyword"},
-                "description": {"type": "text", "analyzer": "ik_max_word"},
+                "description": {"type": "text"},
                 "object_type": {"type": "keyword"},
                 "enterprise": {"type": "keyword"},
                 "material": {"type": "keyword"},

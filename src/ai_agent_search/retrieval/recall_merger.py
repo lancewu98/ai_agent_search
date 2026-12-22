@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 
 from ai_agent_search.config import settings
 from ai_agent_search.core.models import RecallResult, SearchDocument, SearchObjectType
@@ -6,35 +7,34 @@ from ai_agent_search.retrieval.keyword_recall import keyword_recall
 from ai_agent_search.retrieval.vector_recall import vector_recall
 
 
-def _deduplicate_documents(documents: list[SearchDocument]) -> list[SearchDocument]:
-    """按 doc_id 去重：重复文档取 max(score)，source 用 "+" 拼接标记多路命中。"""
-    seen: dict[str, SearchDocument] = {}
-    for doc in documents:
-        if doc.doc_id not in seen:
-            seen[doc.doc_id] = doc
-        else:
-            existing = seen[doc.doc_id]
-            existing.score = max(existing.score, doc.score)
-            existing.source = f"{existing.source}+{doc.source}"
-    return list(seen.values())
-
-
 def _merge_recall_results(results: list[RecallResult]) -> RecallResult:
-    """合并多路召回结果：拼接 → 去重 → 按 score 降序 → 截取 top_k_recall。"""
-    all_documents: list[SearchDocument] = []
-    total_hits = 0
-
+    """使用 RRF 融合关键词和向量召回，避免直接比较两种不同尺度的分数。"""
+    documents: dict[str, SearchDocument] = {}
+    fused_scores: dict[str, float] = defaultdict(float)
     for result in results:
-        all_documents.extend(result.documents)
-        total_hits += result.total_hits
+        for rank, document in enumerate(result.documents, start=1):
+            # 同一文档可能同时被关键词和向量召回，只在 source 里标记一次。
+            if document.doc_id in documents:
+                existing = documents[document.doc_id]
+                if document.source not in existing.source.split("+"):
+                    existing.source = f"{existing.source}+{document.source}"
+            else:
+                documents[document.doc_id] = document
+            # RRF：每条路由按排名给 1/(60+rank) 的倒数分，融合后分数可跨路由比较。
+            fused_scores[document.doc_id] += 1 / (60 + rank)
 
-    merged_documents = _deduplicate_documents(all_documents)
-    merged_documents.sort(key=lambda d: d.score, reverse=True)
+    merged_documents = sorted(
+        documents.values(),
+        key=lambda document: fused_scores[document.doc_id],
+        reverse=True,
+    )
+    for document in merged_documents:
+        document.score = fused_scores[document.doc_id]
 
     return RecallResult(
-        source="merged",
+        source="hybrid_rrf",
         documents=merged_documents[: settings.search.top_k_recall],
-        total_hits=total_hits,
+        total_hits=sum(result.total_hits for result in results),
     )
 
 
@@ -48,6 +48,7 @@ async def parallel_recall(
     可通过 enable_parallel_recall 配置降级为串行执行。
     """
     if settings.search.enable_parallel_recall:
+        # 两路召回互相独立，asyncio.gather 并行执行；return_exceptions 防止单路故障拖垮整体。
         tasks = [
             keyword_recall(query, object_type, top_k),
             vector_recall(query, object_type, top_k),

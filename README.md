@@ -1,328 +1,365 @@
-# ai-agent-search — 基于 LangGraph 的企业级 AI 智能搜索 Agent 平台
+# ai-agent-search — 基于 LangGraph 的企业级工具调用 Agent 学习项目
 
-> 面向企业采购订单与供应订单场景的智能搜索系统。用户输入订单编码或自然语言后，系统会完成意图识别、路由分发、文档召回、可选重排，并基于检索结果生成回答。
+> 面向企业采购订单和供应订单场景的 Agent 学习项目。
 >
-> 整条链路由 LangGraph 编排，通过共享状态在节点之间传递上下文，并由 Elasticsearch 同时提供关键词倒排与向量检索能力。
+> 项目模拟一个企业订单智能助手：大模型理解用户目标、选择业务工具、观察工具结果，并继续决策或生成回答。项目包含工具调用循环、Agentic RAG、会话记忆、导出确认、MCP 外部工具和 Elasticsearch 混合检索。
 
-## 1. 快速理解
+## 1. 项目定位
 
-可以把项目理解成一条“智能搜索流水线”：
+这是一个尽量精简、但覆盖 Agent 开发核心面试点的项目：
 
-- 前台接收用户问题，例如“查询A企业的采购订单”。
-- 调度节点判断问题类型，决定走编码查询、垂直搜索、自然语言搜索还是关键词兜底。
-- 搜索节点到 Elasticsearch 中找到候选订单。
-- 必要时用本地 BM25 对候选订单重新排序，留下最相关的少量结果。
-- RAG 节点把检索结果交给大模型，整理成一段容易阅读的回答。
-
-这里的 **Agent** 是承担明确职责的程序节点。各节点不直接互相调用，而是从共享的 `SearchState` 读取信息、写回结果，由 LangGraph 根据状态决定下一步执行哪个节点。
-
-项目包含两条工作线：
-
-1. **离线入库**：`data/index_data.py` 读取订单数据，用 sentence-transformers 生成向量，再把订单文本和向量写入 Elasticsearch。
-2. **在线查询**：FastAPI 或 CLI 接收查询，执行 LangGraph 工作流，最后返回结构化订单列表和自然语言回答。
-
-## 2. 核心能力
-
-| 能力 | 说明 |
+| 能力 | 实现方式 |
 |---|---|
-| 编码精确查询 | 6~20 位纯数字当作订单编码，使用 ES `term` 精确匹配，最多返回 1 条 |
-| 垂直条件搜索 | 识别「采购订单」「供应订单」等业务对象，定向查询并过滤 `object_type` |
-| 自然语言搜索 | 尝试用 LLM 把自然语言转成 ES DSL，再执行检索；DSL 不可用时退回 `multi_match` |
-| 关键词兜底 | 关键词 BM25 与向量语义召回并行执行，合并去重后再做本地 BM25 精排 |
-| RAG 回答 | 基于最终检索文档生成简洁回答；无文档时直接返回固定提示，不调用大模型 |
-| 意图缓存 | 当前只在垂直搜索分支记录缓存键，作为后续接入 Redis 的预留接口 |
-| MCP 工具层 | 预留外部工具注册与调用能力，例如 ERP、数据库，目前尚未接入主流程 |
-| HTTP 接口 | FastAPI 提供 `POST /search` 和 `GET /health` |
+| Agent 推理循环 | LangGraph `StateGraph` 中的 `agent ⇄ tools` 循环 |
+| LLM 工具调用 | 模型通过 Function Calling 选择工具并生成参数 |
+| Agentic RAG | 工具检索订单，模型基于工具返回的文档生成最终回答 |
+| 混合检索 | Elasticsearch 关键词 BM25 + KNN 向量召回，使用 RRF 融合 |
+| 本地精排 | jieba 分词 + rank-bm25 对候选订单再次排序 |
+| 会话记忆 | LangGraph Checkpointer，按 `user_id + session_id` 保存消息 |
+| Human-in-the-Loop | 导出前调用 `interrupt()`，询问用户是否导出及导出目录 |
+| MCP 接入 | 本地模拟 ERP MCP Server，动态发现并转换成 LangChain 工具 |
+| API 服务 | FastAPI 提供搜索、导出确认恢复和健康检查接口 |
+| 测试 | 使用脚本化模型和真实 MCP 子进程验证核心行为 |
 
-## 3. 技术栈与术语速查
+它已经不再使用固定的“编码 / 垂直 / 自然语言 / 关键词”四路规则分支，而是一个统一的工具调用 Agent。
 
-主要技术选型：
+## 2. Agent 工作流
 
-- 工作流编排：LangGraph
-- 大模型接入：LangChain + langchain-openai，连接 OpenAI 兼容接口
-- 向量嵌入：sentence-transformers，默认模型 `shibing624/text2vec-base-chinese`
-- 搜索存储：Elasticsearch 8.x，支持倒排索引与 KNN 向量检索
-- 中文分词与重排：jieba + rank-bm25
-- Web 服务：FastAPI + uvicorn
-- 数据校验：Pydantic 2
-- 外部工具协议：MCP（Model Context Protocol）
-
-| 名词 | 通俗解释 | 在项目中的用途 |
-|---|---|---|
-| Agent | 承担某项职责的程序模块 | 负责鉴权、意图识别、搜索或回答生成中的一个环节 |
-| LangGraph / DAG | 把多个步骤连成有向无环图的编排框架 | 控制节点顺序、条件分支，并在节点间传递状态 |
-| Elasticsearch | 支持全文检索和向量检索的搜索数据库 | 存储订单，完成关键词召回和向量召回 |
-| ES DSL | 描述 Elasticsearch 查询条件的 JSON 结构 | LLM 将自然语言转换成 DSL 后交给 ES 执行 |
-| NL2DSL | Natural Language to DSL，自然语言转查询语句 | 把“查询A企业的采购订单”转成可执行的 ES 查询 |
-| jieba | 中文分词工具 | 在本地重排前把订单文本和查询拆成词语 |
-| BM25 | 经典文本相关性打分算法 | 根据词频、词的稀有程度和文档长度给候选文档打分 |
-| rank-bm25 | Python 的 BM25 实现库 | 在候选小集合上重新计算 BM25 分数 |
-| sentence-transformers | 把句子转换为数值向量的工具库 | 生成订单向量和查询向量，用于语义召回 |
-| Embedding / 向量 | 用一组数字表示文本语义 | 语义相近的文本，其向量距离通常更近 |
-| KNN / 余弦相似度 | 在高维向量空间中寻找最接近的向量 | 找出与查询语义最接近的订单 |
-| RAG | Retrieval-Augmented Generation，检索增强生成 | 先找文档，再让大模型依据文档生成回答 |
-| FastAPI | Python Web 接口框架 | 定义 HTTP 接口、请求模型和响应模型 |
-| uvicorn | 运行 FastAPI 应用的 Web 服务器 | 监听端口并接收 HTTP 请求 |
-| Pydantic | Python 数据校验与序列化工具 | 校验请求、响应和订单对象 |
-| MCP | 接入外部工具和服务的统一协议 | 预留 ERP、数据库等外部工具扩展能力 |
-
-## 4. 项目结构
-
-```text
-ai_agent_search/
-├── pyproject.toml                         # 项目依赖、构建配置与 Ruff 规则
-├── .env / .env.example                    # LLM、Elasticsearch 等环境变量
-├── data/
-│   └── sample_data.json                   # 示例订单数据
-├── src/ai_agent_search/
-│   ├── __main__.py                        # CLI 入口
-│   ├── main.py                            # FastAPI 入口与生命周期管理
-│   ├── config.py                          # ES、LLM、Embedding、Search 配置
-│   ├── core/models.py                     # 枚举、订单、意图、请求与响应模型
-│   ├── agents/
-│   │   ├── state.py                       # SearchState 共享工作流状态
-│   │   ├── graph.py                       # 构建并编译 LangGraph 工作流
-│   │   ├── coordinator.py                 # 鉴权/查询条件路由与 RAG 节点
-│   │   └── sub_agents/
-│   │       ├── auth_agent.py              # 鉴权占位节点
-│   │       ├── intent_recognition_agent.py
-│   │       ├── encoding_search_agent.py
-│   │       ├── vertical_search_agent.py
-│   │       ├── natural_language_agent.py
-│   │       └── keyword_fallback_agent.py
-│   ├── retrieval/
-│   │   ├── es_client.py                   # Elasticsearch 异步客户端
-│   │   ├── keyword_recall.py              # 关键词召回
-│   │   ├── vector_recall.py               # 向量召回
-│   │   ├── recall_merger.py               # 并行召回与合并去重
-│   │   └── nl2dsl.py                      # 大模型自然语言转 DSL
-│   ├── embeddings/embedding_service.py    # sentence-transformers 封装
-│   ├── ranking/bm25_reranker.py           # jieba + BM25 本地精排
-│   ├── rag/rag_generator.py               # 大模型 RAG 回答生成
-│   ├── cache/intent_cache.py              # 内存意图缓存
-│   ├── data/index_data.py                 # 示例数据向量化与入库
-│   └── mcp/mcp_tools.py                   # MCP 外部工具管理
-└── tests/
-    ├── test_intent_recognition.py         # 意图识别测试
-    └── test_auth_routing.py               # 鉴权短路路由测试
-```
-
-## 5. 工作流与 Agent 协作
-
-### 5.1 工作流 DAG
-
-工作流定义在 [graph.py](src/ai_agent_search/agents/graph.py)，核心结构如下：
+核心图定义在 [graph.py](src/ai_agent_search/agents/graph.py)：
 
 ```mermaid
 flowchart TD
     START --> AUTH["auth：鉴权"]
     AUTH -->|"auth_passed=false"| END_NODE["END"]
-    AUTH -->|"auth_passed=true"| INTENT["intent_recognition：意图识别"]
-    INTENT -->|"ENCODING"| ENCODING["encoding_search：编码精确搜索"]
-    INTENT -->|"VERTICAL_SEARCH"| VERTICAL["vertical_search：垂直条件搜索"]
-    INTENT -->|"NATURAL_LANGUAGE"| NL["natural_language_search：自然语言搜索"]
-    INTENT -->|"KEYWORD_FALLBACK"| FALLBACK["keyword_fallback：关键词兜底"]
-    ENCODING --> RAG["rag_answer：RAG 回答生成"]
-    VERTICAL --> RAG
-    NL --> RAG
-    FALLBACK --> RAG
-    RAG --> END_NODE
+    AUTH -->|"auth_passed=true"| AGENT["agent：LLM 决策"]
+    AGENT -->|"有 tool_calls"| TOOLS["tools：ToolNode 执行工具"]
+    TOOLS -->|"ToolMessage 观察结果"| AGENT
+    AGENT -->|"无 tool_calls：最终回答"| END_NODE
 ```
 
-所有请求先进入 `auth` 节点，再由 `route_after_auth` 执行条件路由：`auth_passed=false` 时直接进入 `END`，`auth_passed=true` 时才进入 `intent_recognition`。这样鉴权失败的请求不会执行意图识别、缓存读写或后续模型调用。
+一次请求会经历：
 
-鉴权通过后再由 `dispatch_by_query_type` 根据 `query_type` 分发到四个搜索节点。鉴权判断与查询类型判断已经拆开，分别位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py) 的 `route_after_auth` 和 `dispatch_by_query_type` 中。
+1. 用户请求进入 `auth` 节点。
+2. 鉴权失败直接结束，不进入 Agent；鉴权通过后进入 `agent`。
+3. Agent 把历史消息和工具列表发给大模型。
+4. 如果模型返回 `tool_calls`，`ToolNode` 执行对应工具。
+5. 工具结果以 `ToolMessage` 回到消息中，再进入下一轮 Agent。
+6. 模型不再请求工具时，输出最终回答并结束。
 
-当前 `auth` 节点仍是恒通过的占位实现，但鉴权短路结构已经生效；后续接入 SSO 或权限中心时，只需在鉴权失败时返回 `auth_passed=False`。
-
-LangGraph 的价值主要有三点：
-
-- **状态统一**：所有节点共享 `SearchState`，不需要逐层传递参数。
-- **流程清晰**：固定步骤使用普通边，类型判断使用条件边。
-- **易于扩展**：增加一种查询类型时，可以新增节点并在路由表注册。
-
-### 5.2 SearchState：节点共享的“任务单”
-
-[state.py](src/ai_agent_search/agents/state.py) 中的 `SearchState` 是整条链路的共享上下文。每个节点读取自己需要的字段，并返回一个只包含更新内容的字典，LangGraph 会将其合并进状态。
-
-| 阶段 | 主要字段 | 说明 |
-|---|---|---|
-| 请求输入 | `query`、`user_id`、`session_id`、`page`、`page_size`、`filters` | 来自 HTTP 请求或 CLI |
-| 意图识别 | `query_type`、`intents`、`search_objects`、`object_types` | 决定后续搜索分支和业务对象 |
-| 检索结果 | `candidate_documents`、`final_documents`、`total`、`encoding_match` | 粗排候选、最终结果与命中数量 |
-| 鉴权与错误 | `auth_passed`、`error` | 当前鉴权恒为通过 |
-| 回答 | `answer`、`cache_hit` | 最终自然语言回答与缓存命中标记 |
-
-### 5.3 意图识别与路由
-
-意图识别位于 [intent_recognition_agent.py](src/ai_agent_search/agents/sub_agents/intent_recognition_agent.py)，使用正则表达式和业务关键词，不调用大模型。路由优先级从高到低为：
-
-| 优先级 | QueryType | 触发条件 | 搜索节点 |
-|---|---|---|---|
-| 1 | `ENCODING` | 输入为 6~20 位纯数字 | 编码精确搜索 |
-| 2 | `VERTICAL_SEARCH` | 命中「采购/采购订单」或「供应/供应订单」，且不含自然语言触发词 | 垂直条件搜索 |
-| 3 | `NATURAL_LANGUAGE` | 含「查询、搜索、查找、显示、列出、找、是什么、有哪些、多少、哪个/哪些/哪里」等表达 | 自然语言搜索 |
-| 4 | `KEYWORD_FALLBACK` | 以上条件均不满足 | 关键词兜底 |
-
-典型路由示例：
-
-| 输入 | 路由结果 | 原因 |
-|---|---|---|
-| `126325485758` | 编码精确搜索 | 6~20 位纯数字 |
-| `采购订单` | 采购订单垂直搜索 | 命中业务关键词，且没有自然语言触发词 |
-| `查询A企业的采购订单` | 自然语言搜索 | 命中“查询”，同时保留“采购”对象类型过滤 |
-| `1440 基体` | 关键词兜底 | 未命中编码、垂直关键词或自然语言触发词 |
-
-路由函数 `dispatch_by_query_type` 位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py)，只根据 `query_type` 选择对应的搜索节点。鉴权失败由 `auth` 后的 `route_after_auth` 提前拦截，不再进入意图识别和查询类型路由。
-
-### 5.4 节点协作关系
-
-| 节点 | 读取 | 写入 | 下一节点 |
-|---|---|---|---|
-| `auth` | 请求上下文 | `auth_passed` | 条件路由：失败进入 `END`，通过后进入意图识别 |
-| `intent_recognition` | `query`、用户和会话信息 | `query_type`、`intents`、对象类型 | 条件路由 |
-| `encoding_search` | 识别出的编码 | 最多 1 条精确匹配订单 | RAG |
-| `vertical_search` | 对象类型、关键词、分页信息 | 对应子索引中的订单 | RAG |
-| `natural_language_search` | 原始查询、对象类型 | 候选文档、最终文档、总数 | RAG |
-| `keyword_fallback` | 原始查询、对象类型 | 混合召回结果与重排结果 | RAG |
-| `rag_answer` | 查询、最终文档 | 自然语言回答 | END |
-
-### 5.5 多路召回与重排
-
-关键词兜底使用“粗排 → 精排”两阶段检索：
+这就是典型的 ReAct 风格 Agent 循环：
 
 ```text
-用户查询
-  ├── 关键词召回：ES multi_match，取前 50 条
-  └── 向量召回：ES KNN，取前 50 条
-                 │
-                 ▼
-       合并去重，按 doc_id 保留最高分
-                 │
-                 ▼
-      candidate_documents（最多 50 条）
-                 │
-                 ▼ 候选超过 10 条时
-      jieba 分词 + BM25Okapi 本地重排
-                 │
-                 ▼
-       final_documents（最多 10 条）→ RAG 回答
+理解目标 → 选择工具 → 执行工具 → 观察结果 → 更新判断 → 回答或继续调用工具
 ```
 
-- Elasticsearch 负责从大量数据中快速筛出候选文档。
-- 本地 BM25 对较小的候选集合重新计算相关性，减少无关结果。
-- 大模型只阅读最终保留的少量文档，避免无效 token 消耗。
+Agent 共享状态定义在 [state.py](src/ai_agent_search/agents/state.py)：
 
-## 6. 大模型使用位置
+| 字段 | 作用 |
+|---|---|
+| `query` | 本轮用户查询 |
+| `user_id` / `session_id` | 会话身份和持久化线程标识 |
+| `auth_passed` | 鉴权结果，失败时立即结束 |
+| `iterations` | 本轮 Agent 已执行的推理步数 |
+| `messages` | 消息历史，使用 `add_messages` 追加并持久化 |
 
-当前代码中只有两处会调用生成式大模型，二者都使用 `langchain_openai.ChatOpenAI` 连接 OpenAI 兼容接口：
+为了避免 Agent 无限循环：
 
-| 用途 | 调用位置 | 触发条件 | 输入与输出 |
-|---|---|---|---|
-| 自然语言转 ES 查询 | [nl2dsl.py](src/ai_agent_search/retrieval/nl2dsl.py) 的 `nl_to_dsl()` | 请求进入自然语言搜索分支 | 输入用户原话，输出 Elasticsearch Query DSL 的 JSON |
-| 根据检索结果生成回答 | [rag_generator.py](src/ai_agent_search/rag/rag_generator.py) 的 `generate_rag_answer()` | 任意搜索分支得到非空 `final_documents` 后 | 输入用户查询和最终订单列表，输出自然语言回答 |
+- `settings.agent.max_iterations` 默认限制最多 4 轮推理。
+- `settings.agent.max_history_messages` 默认只向模型提供最近 20 条消息。
+- 工具异常由 `ToolNode(handle_tool_errors=True)` 转成可观察的工具错误。
+- 模型调用失败时返回兜底回复，不让整个服务崩溃。
 
-模型名称、API Key 和接口地址在 [config.py](src/ai_agent_search/config.py) 中配置，默认模型名为 `qwen-max`，可通过 `LLM_MODEL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL` 覆盖。
+## 3. 业务工具
 
-以下环节不调用生成式大模型：
+工具定义在 `src/ai_agent_search/tools/`，启动时会和 MCP 工具一起绑定给大模型。
 
-- 意图识别：正则表达式和关键词规则。
-- 关键词召回：Elasticsearch 内置 BM25。
-- 向量召回：本地 sentence-transformers 向量模型，只负责文本表示。
-- 本地精排：jieba + rank-bm25。
-- 鉴权、缓存和 MCP 管理模块。
-
-NL2DSL 的降级行为需要注意：模型返回内容不是合法 JSON 时，代码会退回本地关键词 DSL；当前代码没有捕获 `llm.ainvoke()` 本身的网络或接口异常。
-
-## 7. 核心模块详解
-
-### 7.1 数据模型
-
-[models.py](src/ai_agent_search/core/models.py) 定义项目中的枚举和 Pydantic 数据模型。
-
-| 类型 | 作用 | 关键取值或字段 |
+| 工具 | 类型 | 作用 |
 |---|---|---|
-| `QueryType` | 查询路由类型 | `encoding`、`vertical_search`、`natural_language`、`keyword_fallback` |
-| `SearchObjectType` | 业务对象类型 | `purchase_order`、`supply_order`、`unknown` |
-| `IntentType` | 意图类型 | `query_by_encoding`、`query_by_condition`、`query_by_natural_language`、`multi_intent` |
-| `SearchDocument` | 搜索命中的订单 | `doc_id`、`name`、`encoding`、`description`、`object_type`、`score`、`source` |
-| `SearchIntent` | 意图与槽位 | `intent_type`、`search_object`、`slots`、`raw_query` |
-| `SearchRequest` | HTTP 请求 | `query`、`user_id`、`session_id`、`page`、`page_size`、`filters` |
-| `SearchResponse` | HTTP 响应 | `query_type`、`intents`、`documents`、`total`、`answer`、`cache_hit` |
+| `search_orders` | 内置 | 关键词 + 向量混合检索订单，可按订单类型和企业过滤 |
+| `lookup_order_by_encoding` | 内置 | 按 6~20 位订单编码精确查询 |
+| `get_order_detail` | 内置 | 根据 `po-001` 等订单 ID 查询详情 |
+| `export_orders` | 内置导出工具 | 查询后询问用户是否导出及导出目录，确认后写出 CSV/JSON 文件 |
+| `erp_get_supplier_status` | MCP | 查询供应商合作状态和交付周期 |
+| `erp_get_approval_status` | MCP | 查询订单审批状态 |
 
-### 7.2 检索层
+项目严格保持只读：不提供修改、取消或创建业务订单的工具，只提供查询和导出。
 
-- [es_client.py](src/ai_agent_search/retrieval/es_client.py)：懒加载 `AsyncElasticsearch` 单例，CLI 和 FastAPI 退出时关闭连接。
-- [keyword_recall.py](src/ai_agent_search/retrieval/keyword_recall.py)：使用 `multi_match` 检索名称、描述和编码，权重为 `name^3`、`description^2`、`encoding`，支持按对象类型过滤。
-- [vector_recall.py](src/ai_agent_search/retrieval/vector_recall.py)：将查询编码为 768 维向量，通过 ES KNN 检索 `embedding` 字段，默认取 50 条，候选池 `num_candidates=500`。
-- [recall_merger.py](src/ai_agent_search/retrieval/recall_merger.py)：并行执行关键词和向量召回，按 `doc_id` 去重，重复文档取最高分，并用 `+` 记录多路命中来源。
-- `retrieval/__init__.py`：提供 `parse_es_hits()`，统一将 ES 命中结果转换为 `SearchDocument`。
+`search_orders` 的检索流程：
 
-### 7.3 向量嵌入与本地重排
+```text
+查询文本
+  ├── ES multi_match 关键词召回
+  └── ES KNN 向量召回
+          │
+          ▼
+     RRF 融合与去重
+          │
+          ▼
+ 可选按企业过滤 → 本地 BM25 精排 → JSON 文档结果
+```
 
-[embedding_service.py](src/ai_agent_search/embeddings/embedding_service.py) 使用单例懒加载 sentence-transformers 模型：
+工具返回稳定的 JSON 结构：
 
-- 默认模型：`shibing624/text2vec-base-chinese`
-- 默认设备：CPU
-- 默认对向量做归一化，便于使用余弦相似度
+```json
+{
+  "documents": [
+    {
+      "doc_id": "po-001",
+      "name": "采购订单202608241349",
+      "encoding": "126325483658",
+      "object_type": "purchase_order"
+    }
+  ],
+  "returned": 1,
+  "matched_total": 1
+}
+```
 
-索引文档时将名称、描述、企业和材料拼接后编码：
+这样 Agent 能理解工具结果，程序也能从 `ToolMessage` 中提取本次命中的结构化 `documents` 返回给 API 调用方。
+
+## 4. Agentic RAG
+
+传统 RAG 常见结构是“检索节点 → 独立回答节点”。本项目把两段合并进 Agent 循环：
+
+1. 模型决定调用 `search_orders` 或其他查询工具。
+2. 工具从 Elasticsearch 检索订单并返回文档。
+3. 文档作为 `ToolMessage` 进入消息历史。
+4. 下一轮 Agent 根据这些真实文档生成最终回答。
+
+因此，最终回答就是 RAG 的生成阶段，检索证据和回答在同一条 Agent 轨迹里完成。这样做有几个好处：
+
+- 省掉一次重复的大模型调用。
+- 模型可以根据第一次结果决定是否继续调用工具，例如再查详情或审批状态。
+- 最终回答中的订单信息来自工具证据。
+- API 同时返回 `answer`、`documents` 和 `tool_calls`，便于审计和调试。
+
+如果产品只需要订单列表，不需要自然语言回答，可以直接使用 `search_orders` 的结果，不必使用完整 Agent。
+
+## 5. 会话记忆
+
+项目使用 LangGraph `InMemorySaver` 作为 Checkpointer：
 
 ```python
-text = f"{doc['name']} {doc['description']} {doc.get('enterprise', '')} {doc.get('material', '')}"
+checkpointer = InMemorySaver()
+graph = workflow.compile(checkpointer=checkpointer)
 ```
 
-[bm25_reranker.py](src/ai_agent_search/ranking/bm25_reranker.py) 使用 `jieba.cut_for_search()` 分词，再通过 `BM25Okapi` 对候选文本重新打分，默认保留前 10 条。中文没有天然空格，jieba 的作用就是把文本拆成 BM25 能够比较的词。
-
-### 7.4 RAG 节点：作用和边界
-
-RAG 是 Retrieval-Augmented Generation，即“检索增强生成”。项目里的 `rag_answer` 节点只负责生成阶段，具体实现在 [coordinator.py](src/ai_agent_search/agents/coordinator.py) 和 [rag_generator.py](src/ai_agent_search/rag/rag_generator.py)。
-
-执行步骤：
-
-1. 读取用户查询和 `final_documents`。
-2. 将每条订单的名称、编码、类型和描述格式化为编号文本块。
-3. 将用户查询和文档上下文一起发给大模型。
-4. System Prompt 要求模型只依据检索文档回答，突出名称、编码和描述。
-5. 将模型返回的内容写入 `answer`。
-
-没有检索到文档时，节点直接返回固定提示，不调用大模型。
-
-RAG 节点不会改变召回和排序结果。`final_documents` 在进入该节点前已经确定，RAG 只是额外生成一个 `answer` 字段。因此，如果产品只需要订单列表或表格，精排后可以直接返回 `documents`；如果需要对话式搜索助手，RAG 可以把多条订单汇总成更易读的回答。
-
-使用 RAG 的代价是增加一次大模型调用，带来额外延迟和费用，也存在模型误解上下文的可能。当前项目对任意非空搜索结果都会调用 RAG，包括编码精确查询；后续可以增加开关，或者对明确编码查询直接返回结构化结果。
-
-### 7.5 缓存、MCP 与配置
-
-**缓存**：[intent_cache.py](src/ai_agent_search/cache/intent_cache.py) 使用内存字典，键为 `MD5(query-user_id-session_id)`，值为对象类型列表。当前只有垂直搜索分支写入缓存，识别流程本身并未跳过，主要作为后续接入 Redis 的预留接口。
-
-**MCP**：[mcp_tools.py](src/ai_agent_search/mcp/mcp_tools.py) 提供 `MCPToolManager`，支持注册 stdio 模式的外部 MCP Server、发现工具和调用工具。该模块目前尚未挂入 LangGraph 工作流。
+每一轮请求都会生成：
 
 ```python
-manager = get_mcp_tool_manager()
-await manager.register_server("erp", "node", ["./erp-mcp-server.js"])
-await manager.call_tool("erp.query_order", {"order_no": "126325485758"})
+{"configurable": {"thread_id": f"{user_id}:{session_id}"}}
 ```
 
-**配置**：[config.py](src/ai_agent_search/config.py) 聚合所有运行参数：
+同一个 `user_id + session_id` 下，`messages` 会由 Checkpointer 保存并追加。例如：
 
-| 配置类 | 关键字段 | 默认值或环境变量 |
+1. 用户问：“查询A企业的采购订单。”
+2. 用户继续问：“只看钢铁基体的。”
+3. 大模型能看到上一轮消息和工具结果，理解“只看钢铁基体的”是在上一轮条件下继续筛选。
+
+当前使用的内存 Checkpointer 适合学习和单进程演示，服务重启后会话会丢失。生产环境应替换为：
+
+- `PostgresSaver`：数据库持久化。
+- `Redis` 或 `MongoDB`：分布式会话状态。
+- 定期清理历史消息，避免上下文无限增长。
+- 权限每次重新校验，不能直接复用历史中的权限信息。
+
+## 6. Human-in-the-Loop：导出确认
+
+本项目是只读项目，不提供修改、取消或创建订单的工具。Human-in-the-Loop 用在导出前确认：Agent 暂停并询问用户是否需要导出查询结果，以及希望把文件写到哪个目录。
+
+如果用户只发起普通查询，Agent 可以在最终回答末尾询问是否需要导出，但不会自行调用导出工具。用户明确要求导出后，`export_orders` 工具会在写出文件之前调用 `interrupt()`：
+
+```python
+confirmation = interrupt({
+    "tool_name": "export_orders",
+    "arguments": {
+        "query": query,
+        "file_format": file_format,
+        "destination": destination,
+    },
+    "message": "是否导出本次查询结果？可指定导出根目录下的子目录。",
+})
+```
+
+完整流程：
+
+```text
+用户：把A企业的采购订单导出为 CSV
+  ↓
+Agent 调用 export_orders
+  ↓
+interrupt 暂停并询问：是否导出？导出到哪个目录？
+  ↓
+POST /search 返回 status=waiting_user 和 human_prompt
+  ↓
+用户调用 POST /search/resume，提交 confirmed=true 和 destination=reports/2026
+  ↓
+Agent 恢复、查询订单并生成 CSV 文件
+  ↓
+业务订单数据保持不变
+```
+
+等待用户确认时，`POST /search` 返回类似：
+
+```json
+{
+  "query": "导出A企业的采购订单",
+  "session_id": "s-export",
+  "status": "waiting_user",
+  "answer": "",
+  "documents": [],
+  "human_prompt": {
+    "tool_name": "export_orders",
+    "arguments": {
+      "query": "A企业的采购订单",
+      "enterprise": "A企业",
+      "file_format": "csv",
+      "destination": ""
+    },
+    "message": "是否导出本次查询结果？可指定导出根目录下的子目录，例如 reports/2026；拒绝则不会生成文件。"
+  }
+}
+```
+
+用户确认并指定目录：
+
+```bash
+curl -X POST http://localhost:8000/search/resume -H "Content-Type: application/json" -d '{"user_id":"demo-user","session_id":"s-export","confirmed":true,"destination":"reports/2026","comment":"导出到报表目录"}'
+```
+
+恢复时必须使用相同的 `user_id` 和 `session_id`，因为 LangGraph 依靠 `thread_id` 找回暂停的 Checkpoint。
+
+导出安全规则：
+
+- 文件格式支持 CSV 和 JSON。
+- 默认导出根目录由 `EXPORT_ROOT` 配置，默认值为项目下的 `exports/`。
+- 用户只能指定导出根目录内的子目录，系统会阻止 `../` 等目录穿越。
+- 用户选择不导出时，不创建任何文件。
+- 导出操作不会修改 Elasticsearch 中的业务订单数据。
+
+真实生产系统中还可以增加导出任务审计、文件过期清理、敏感字段脱敏和下载权限控制。
+
+## 7. MCP 接入
+
+项目包含一个本地模拟 ERP MCP Server：[erp_server.py](src/ai_agent_search/mcp/erp_server.py)。
+
+它使用 `FastMCP` 暴露两个工具：
+
+- `get_supplier_status(supplier)`：查询供应商履约状态。
+- `get_approval_status(order_id)`：查询订单审批状态。
+
+[main.py](src/ai_agent_search/main.py) 启动时，通过 [mcp_tools.py](src/ai_agent_search/mcp/mcp_tools.py) 连接 MCP Server：
+
+```text
+应用启动
+  ↓
+启动本地 ERP MCP Server（stdio）
+  ↓
+MCPToolManager 初始化会话并 list_tools
+  ↓
+把 MCP JSON Schema 转成 Pydantic 参数模型
+  ↓
+转换成 LangChain StructuredTool
+  ↓
+和内置工具一起绑定给 Agent
+```
+
+对应工具名为：
+
+- `erp_get_supplier_status`
+- `erp_get_approval_status`
+
+如果 MCP Server 启动失败，应用会记录日志并降级为只使用内置订单工具，不影响基础查询。生产环境中 MCP 更适合连接 ERP、OA、CRM、供应商系统等外部能力，不宜把所有内部函数都强行包装成 MCP。
+
+## 8. 大模型使用位置
+
+重构后，项目中只有一处大模型调用节点：
+
+| 位置 | 作用 |
+|---|---|
+| `agent` 节点 | 理解目标、选择工具、生成工具参数、观察工具结果并生成最终 RAG 回答 |
+
+不再存在独立的 NL2DSL 节点或单独的 RAG 总结节点，因为工具调用和知识增强回答已经统一在 Agent 循环中完成。
+
+以下部分不使用生成式大模型：
+
+- Elasticsearch 关键词检索：内置 BM25。
+- 向量召回：本地 sentence-transformers 嵌入模型。
+- 本地重排：jieba + rank-bm25。
+- 鉴权、会话持久化、MCP 协议通信。
+
+模型通过 `langchain_openai.ChatOpenAI` 接入 OpenAI 兼容接口，配置项在 [config.py](src/ai_agent_search/config.py)：
+
+- `LLM_MODEL`：默认 `qwen-max`
+- `OPENAI_API_KEY`：模型 API Key
+- `OPENAI_BASE_URL`：OpenAI 兼容接口地址
+
+## 9. 项目结构
+
+```text
+ai_agent_search/
+├── pyproject.toml
+├── .env / .env.example
+├── data/sample_data.json
+├── src/ai_agent_search/
+│   ├── __main__.py                     # CLI 入口
+│   ├── main.py                         # FastAPI、MCP 生命周期、搜索与审批接口
+│   ├── config.py                       # ES / LLM / Embedding / Search / Agent 配置
+│   ├── core/models.py                  # 请求、响应、订单、工具轨迹和审批模型
+│   ├── agents/
+│   │   ├── state.py                    # AgentState 消息状态
+│   │   └── graph.py                    # Agent 图、循环、记忆、HITL 和响应构建
+│   ├── tools/
+│   │   ├── order_tools.py              # 混合搜索、编码查询、订单详情
+│   │   └── export_tools.py             # 导出确认与 CSV/JSON 文件生成
+│   ├── mcp/
+│   │   ├── mcp_tools.py                # MCP 客户端和 LangChain 工具适配
+│   │   └── erp_server.py               # 本地模拟 ERP MCP Server
+│   ├── retrieval/
+│   │   ├── es_client.py                # AsyncElasticsearch 单例
+│   │   ├── keyword_recall.py           # 关键词召回
+│   │   ├── vector_recall.py            # KNN 向量召回
+│   │   └── recall_merger.py            # RRF 融合
+│   ├── embeddings/embedding_service.py # sentence-transformers 封装
+│   ├── ranking/bm25_reranker.py        # 本地 BM25 精排
+│   └── data/index_data.py              # 示例数据向量化与索引
+└── tests/
+    ├── test_agent.py                   # 循环、记忆、步数限制、HITL
+    └── test_tools.py                   # 业务工具和 MCP 测试
+```
+
+## 10. 技术栈与术语速查
+
+| 名词 | 通俗解释 | 在本项目中的用途 |
 |---|---|---|
-| `ElasticsearchConfig` | `hosts`、`username`、`password`、`index_prefix` | `http://localhost:9200`、`elastic`、`changeme`、`ai_agent_search` |
-| `EmbeddingConfig` | `model_name`、`device`、`normalize_embeddings` | `shibing624/text2vec-base-chinese`、CPU、开启 |
-| `LLMConfig` | `model`、`api_key`、`base_url`、`temperature`、`max_tokens` | `LLM_MODEL`、`OPENAI_API_KEY`、`OPENAI_BASE_URL` |
-| `CacheConfig` | `backend`、`redis_host`、`redis_port`、`ttl_seconds` | 内存、`localhost:6379`、300 秒；Redis 尚未实现 |
-| `SearchConfig` | `top_k_recall`、`top_k_rerank`、`enable_parallel_recall` | 50、10、开启 |
+| LangGraph | 编排有状态 Agent 的图运行框架 | 构建 `auth → agent ⇄ tools` 图 |
+| Tool Calling | 模型输出“调用哪个工具和参数” | Agent 自主选择订单查询和外部能力 |
+| ToolNode | LangGraph 提供的工具执行节点 | 执行模型生成的 `tool_calls` |
+| Checkpointer | 保存图状态的持久化组件 | 保存消息历史、支持多轮对话和导出确认恢复 |
+| interrupt / Command | 暂停与恢复图执行 | 导出前等待用户确认和目录输入 |
+| Human-in-the-Loop | 人在关键步骤中参与决策 | 导出前确认是否导出以及目标目录 |
+| MCP | 连接 AI 应用与外部系统的开放协议 | 把模拟 ERP 工具提供给 Agent |
+| RAG | 检索增强生成 | 工具先找订单，模型基于证据回答 |
+| Elasticsearch | 支持全文和向量检索的搜索数据库 | 存储订单文档及 Embedding |
+| RRF | Reciprocal Rank Fusion，倒数排名融合 | 融合关键词和向量两路召回结果 |
+| BM25 | 文本相关性打分算法 | 关键词召回和本地精排 |
+| jieba | 中文分词工具 | 为 BM25 切分中文订单文本 |
+| sentence-transformers | 文本向量化模型库 | 将订单和查询转换成向量 |
+| FastAPI | Python Web 接口框架 | 提供搜索、审批恢复和健康检查接口 |
+| uvicorn | 运行 FastAPI 的 Web 服务器 | 监听 HTTP 端口并处理并发请求 |
+| Pydantic | 数据校验和序列化工具 | 校验请求、响应和工具参数 |
 
-## 8. 快速开始
+## 11. 快速开始
 
-### 8.1 环境要求
+### 11.1 环境要求
 
 - Python 3.11 或更高版本
-- Elasticsearch 8.x，客户端版本限制为 `&lt;9.0.0`
-- IK Analyzer：`index_data.py` 的索引 mapping 使用了 `ik_max_word`，使用默认导入脚本前需要安装 IK 插件，或者把 mapping 改为 Elasticsearch 内置的 `standard` 分词器
+- Elasticsearch 8.x
+- 可访问的大模型 OpenAI 兼容接口
 
-### 8.2 安装依赖
+示例索引使用 Elasticsearch 默认文本分词器，不再强制要求安装 IK Analyzer 插件。
+
+### 11.2 安装依赖
 
 ```bash
 cd ai_agent_search
@@ -333,69 +370,50 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-需要运行测试或代码检查时安装开发依赖：
+需要运行测试和代码检查时：
 
 ```bash
 pip install -e ".[dev]"
 ```
 
-### 8.3 配置环境变量
+### 11.3 配置环境变量
 
 ```bash
 cp .env.example .env
 ```
 
-在 `.env` 中配置：
-
 ```dotenv
-OPENAI_API_KEY=sk-xxxxxxxxxxxx
-OPENAI_BASE_URL=https://your-endpoint/v1
+OPENAI_API_KEY=your-api-key-here
+OPENAI_BASE_URL=https://your-openai-compatible-endpoint/v1
 LLM_MODEL=qwen-max
+
 ES_USERNAME=elastic
 ES_PASSWORD=changeme
+
+EXPORT_ROOT=exports
 ```
 
-### 8.4 启动 Elasticsearch
-
-使用 Docker 启动单节点 Elasticsearch：
+### 11.4 启动 Elasticsearch
 
 ```bash
 docker run -d --name es -p 9200:9200 -p 9300:9300 -e "discovery.type=single-node" -e "xpack.security.enabled=false" -e "ES_JAVA_OPTS=-Xms1g -Xmx1g" docker.elastic.co/elasticsearch/elasticsearch:8.14.3
 ```
 
-连通性检查：
+检查连接：
 
 ```bash
 curl -s http://localhost:9200/_cat/indices?v
 ```
 
-### 8.5 索引示例数据
+### 11.5 索引示例数据
 
 ```bash
 python3 -m ai_agent_search.data.index_data
 ```
 
-脚本会读取 `data/sample_data.json`，使用 sentence-transformers 生成向量，创建 `ai_agent_search_all` 索引，并写入订单和向量。
+脚本会读取 `data/sample_data.json`，生成向量并写入 `ai_agent_search_all` 索引。
 
-> 注意：垂直搜索节点会查询 `ai_agent_search_purchase_order` 或 `ai_agent_search_supply_order`。默认脚本只创建 `ai_agent_search_all`，所以直接体验“采购订单”垂直分支前，需要另外建立对应子索引，或者调整垂直搜索的索引选择逻辑。
-
-### 8.6 命令行测试
-
-```bash
-# 编码精确查询
-python3 -m ai_agent_search "126325485758"
-
-# 垂直条件查询
-python3 -m ai_agent_search "采购订单"
-
-# 自然语言查询，会调用 LLM 生成 DSL
-python3 -m ai_agent_search "查询A企业的采购订单"
-
-# 关键词兜底
-python3 -m ai_agent_search "1440 基体"
-```
-
-### 8.7 启动 HTTP 服务
+### 11.6 启动 API
 
 ```bash
 uvicorn ai_agent_search.main:app --host 0.0.0.0 --port 8000 --reload
@@ -407,96 +425,99 @@ uvicorn ai_agent_search.main:app --host 0.0.0.0 --port 8000 --reload
 curl http://localhost:8000/health
 ```
 
-搜索请求：
+## 12. 使用示例
+
+### 12.1 订单查询
 
 ```bash
-curl -X POST http://localhost:8000/search \
-  -H "Content-Type: application/json" \
-  -d '{"query":"查询A企业的采购订单","user_id":"u-001","session_id":"s-001","page":1,"page_size":10,"filters":{}}'
+curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d '{"query":"查询A企业的钢铁基体采购订单","user_id":"u-001","session_id":"s-001"}'
 ```
 
-## 9. 数据格式说明
+编码精确查询：
 
-`data/sample_data.json` 中的订单结构如下：
-
-```json
-[
-  {
-    "doc_id": "po-001",
-    "name": "采购订单202608241349",
-    "encoding": "126325483658",
-    "description": "A企业的钢铁基体采购的订单记录",
-    "object_type": "purchase_order",
-    "enterprise": "A企业",
-    "material": "钢铁基体"
-  }
-]
+```bash
+curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d '{"query":"126325485758","user_id":"u-001","session_id":"s-002"}'
 ```
 
-| 字段 | 说明 |
-|---|---|
-| `doc_id` | 文档主键，也是 Elasticsearch 的 `_id`，重复导入会覆盖 |
-| `name` | 订单名称，关键词搜索权重最高 |
-| `encoding` | 业务编码，用于精确查询和关键词搜索 |
-| `description` | 订单描述 |
-| `object_type` | `purchase_order` 或 `supply_order` |
-| `enterprise` | 企业名称 |
-| `material` | 材料类型 |
+### 12.2 多轮会话记忆
 
-入库时还会自动生成：
+使用相同的 `user_id` 和 `session_id` 连续调用：
 
-- `embedding`：768 维 `dense_vector`，使用 cosine 相似度
-- `name` 和 `description`：使用 `ik_max_word` 分词的 text 字段
-
-## 10. 典型搜索流程示例
-
-以查询 `查询A企业的采购订单` 为例：
-
-| 步骤 | 节点 | 执行内容 | 主要产出 |
-|---|---|---|---|
-| 1 | `auth` | 当前鉴权为占位实现，直接通过；`route_after_auth` 随后路由到意图识别 | `auth_passed=True` |
-| 2 | `intent_recognition` | 命中“查询”触发自然语言搜索，同时识别“采购”对象类型 | `query_type=NATURAL_LANGUAGE`、`object_types=[PURCHASE_ORDER]` |
-| 3 | `dispatch_by_query_type` | 条件路由到自然语言搜索节点 | 无 |
-| 4 | `natural_language_agent` | 调用 LLM 生成 ES DSL；追加对象类型过滤；搜索 `ai_agent_search_*` | `candidate_documents`、`final_documents`、`total` |
-| 5 | `rag_answer_generator` | 将最终文档格式化为上下文并调用 LLM | `answer` |
-| 6 | `END` | 工作流结束，FastAPI 或 CLI 输出结果 | `SearchResponse` |
-
-返回结果同时包含结构化文档和自然语言回答：
-
-```json
-{
-  "query": "查询A企业的采购订单",
-  "query_type": "natural_language",
-  "documents": [
-    {
-      "doc_id": "po-001",
-      "name": "采购订单202608241349",
-      "encoding": "126325483658",
-      "object_type": "purchase_order"
-    }
-  ],
-  "total": 1,
-  "answer": "根据检索结果，A企业相关采购订单为采购订单202608241349，编码为126325483658。",
-  "cache_hit": false
-}
+```text
+第 1 轮：查询A企业的订单
+第 2 轮：只看采购订单
+第 3 轮：把第一条订单的审批状态告诉我
 ```
 
-## 11. 当前实现说明
+Checkpointer 会保留前面的消息，模型可以结合上下文继续调用工具。
 
-阅读或运行当前版本时，需要留意以下实现细节：
+### 12.3 查询 ERP 审批状态
 
-- 鉴权节点仍为占位实现，恒返回通过；工作流已经在 `auth` 后通过 `route_after_auth` 实现短路，真实鉴权失败时会直接进入 `END`，不会执行意图识别。
-- 对 HTTP 入口，认证失败应在 FastAPI 依赖或网关层返回 `401/403`；图内 `auth` 节点适合作为工作流内部的权限校验或统一兜底。不要直接信任请求体中的 `user_id`。
-- 意图识别完全依靠规则，不调用大模型。
-- RAG 节点不改变排序结果；只要存在最终文档，当前流程就会调用大模型生成回答。
-- 意图缓存只在垂直搜索分支写入，未真正跳过识别步骤；Redis 配置目前是预留项。
-- MCP 工具管理器可独立使用，但尚未接入 LangGraph 节点。
-- 默认导入脚本写入 `ai_agent_search_all`，垂直搜索节点查询对象子索引，两者需要额外对齐。
-- `filters` 字段已进入请求和状态模型，但搜索节点尚未使用；`page`、`page_size` 目前主要在垂直搜索中生效。
-- NL2DSL 只在模型返回内容无法解析为 JSON 时回退到本地 DSL；模型请求本身抛出的异常尚未捕获。
+```bash
+curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d '{"query":"查询 po-002 的审批状态","user_id":"u-001","session_id":"s-001"}'
+```
 
-后续增加合同、发票、物料等其他对象时，可以按以下顺序扩展：
+Agent 会选择 MCP 工具 `erp_get_approval_status`。
 
-1. 在 `SearchObjectType` 中增加对象枚举。
-2. 在 `_VERTICAL_KEYWORDS`、NL2DSL Prompt 和示例数据中补充字段与关键词。
-3. 为对象建立对应索引，或者在统一索引上使用 `object_type` 过滤。
+### 12.4 人工确认导出
+
+本项目只提供查询和导出。以下示例会把 A企业的采购订单导出到 `reports/2026`。
+
+第一步：请求导出。
+
+```bash
+curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d '{"query":"把A企业的采购订单导出到 reports/2026","user_id":"u-001","session_id":"s-export"}'
+```
+
+接口不会立即写文件，而是返回 `status=waiting_user` 和 `human_prompt`。
+
+第二步：确认导出目录。
+
+```bash
+curl -X POST http://localhost:8000/search/resume -H "Content-Type: application/json" -d '{"user_id":"u-001","session_id":"s-export","confirmed":true,"destination":"reports/2026","comment":"确认导出"}'
+```
+
+第三步：Agent 恢复执行，在 `EXPORT_ROOT/reports/2026` 下生成 CSV 或 JSON 文件，并返回导出路径和订单数量。业务订单数据保持不变。
+
+### 12.5 命令行使用
+
+```bash
+python3 -m ai_agent_search "查询A企业的采购订单"
+python3 -m ai_agent_search "查询 po-002 的审批状态"
+python3 -m ai_agent_search "导出A企业的采购订单到 reports/2026"
+```
+
+执行导出时，CLI 会询问是否导出以及导出目录。
+
+## 13. 测试与检查
+
+```bash
+PYTHONPATH=src python3 -m pytest -q
+python3 -m ruff check src tests
+```
+
+测试覆盖：
+
+- 鉴权失败时 Agent 不执行。
+- Agent 调用工具后生成回答并返回文档证据。
+- 相同会话可以读取历史消息，不同会话相互隔离。
+- Agent 达到最大推理步数后自动停止。
+- 导出工具会暂停询问用户，确认后在允许的导出目录生成文件。
+- 导出目录不能越出 `EXPORT_ROOT` 指定范围。
+- 业务工具的结果过滤和序列化。
+- 真实启动 MCP Server、发现工具并调用 ERP 工具。
+
+## 14. 设计取舍与生产化方向
+
+当前项目为了学习 Agent 核心机制，做了这些取舍：
+
+- 所有查询统一进入 LLM Agent，包括编码查询。生产环境可以对高频精确查询增加确定性快速路径，进一步降低成本。
+- 鉴权节点当前恒返回通过。生产环境应接入 JWT、SSO 或权限中心，并在 FastAPI 依赖或网关层返回 401/403，不能直接信任请求体里的 `user_id`。
+- 会话记忆使用 `InMemorySaver`。生产环境应使用 PostgreSQL、Redis 或 MongoDB Checkpointer。
+- 项目严格只读，不提供修改业务订单的工具；导出文件只允许写入 EXPORT_ROOT 指定目录。生产环境如要扩展写操作，应单独设计权限、审批、幂等和审计。
+- MCP 当前连接本地 stdio Server。生产环境可接入企业 ERP、OA、CRM 的远程 MCP 服务，并增加身份认证和按用户授权。
+- 尚未接入完整的 Trace、评测集和告警。生产环境应记录模型调用、工具参数、工具结果、Token、延迟和错误，并建立离线回归测试。
+
+面试时可以这样概括项目：
+
+> 这是一个基于 LangGraph 的企业订单工具调用 Agent。它通过 ReAct 风格的工具循环自主决定查询方式，使用 Elasticsearch 混合检索和 MCP 工具获取证据，基于工具结果完成 RAG 回答；使用 Checkpointer 实现多轮记忆，通过 interrupt 和 Command 在导出前询问用户是否导出及目标目录，并对工具循环设置了最大步数和异常降级。

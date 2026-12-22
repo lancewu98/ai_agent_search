@@ -17,7 +17,7 @@ def parse_es_hits(hits: list[dict[str, Any]], source: str) -> list[SearchDocumen
                 object_type=SearchObjectType(src.get("object_type", "unknown")),
                 score=hit.get("_score", 0.0) or 0.0,
                 source=source,
-                metadata=src,
+                metadata={k: v for k, v in src.items() if k != "embedding"},
             )
         )
     return documents
