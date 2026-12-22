@@ -4,6 +4,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
+from ai_agent_search.agents import graph as graph_module
 from ai_agent_search.agents.graph import (
     build_search_response,
     compile_agent,
@@ -117,6 +118,64 @@ async def test_auth_failure_ends_before_agent_runs():
     assert model.calls == []
 
 
+async def test_encoding_query_uses_fast_path_without_llm(monkeypatch):
+    async def fake_query_order_by_encoding(encoding):
+        return [
+            SearchDocument(
+                doc_id="po-002",
+                name="采购订单202608241440",
+                encoding=encoding,
+                description="B企业的黄铜基体采购订单",
+                object_type="purchase_order",
+            )
+        ]
+
+    monkeypatch.setattr(graph_module, "query_order_by_encoding", fake_query_order_by_encoding)
+    model = ScriptedModel([])
+    graph = compile_agent(
+        model=model,
+        tools=[lookup_order],
+        checkpointer=InMemorySaver(),
+    )
+
+    output, _ = await run_agent_turn(graph, "126325485758", "u1", "s-fast")
+    response = build_search_response(output, "126325485758", "s-fast")
+
+    assert model.calls == []
+    assert response.execution_mode == "fast_path"
+    assert response.documents[0].doc_id == "po-002"
+    assert "126325485758" in response.answer
+
+
+async def test_order_id_query_uses_fast_path_without_llm(monkeypatch):
+    async def fake_query_order_by_id(order_id):
+        return [
+            SearchDocument(
+                doc_id=order_id,
+                name="采购订单202608241349",
+                encoding="126325483658",
+                description="A企业的钢铁基体采购订单",
+                object_type="purchase_order",
+            )
+        ]
+
+    monkeypatch.setattr(graph_module, "query_order_by_id", fake_query_order_by_id)
+    model = ScriptedModel([])
+    graph = compile_agent(
+        model=model,
+        tools=[lookup_order],
+        checkpointer=InMemorySaver(),
+    )
+
+    output, _ = await run_agent_turn(graph, "po-001", "u1", "s-order-id")
+    response = build_search_response(output, "po-001", "s-order-id")
+
+    assert model.calls == []
+    assert response.execution_mode == "fast_path"
+    assert response.documents[0].doc_id == "po-001"
+    assert "po-001" in response.answer
+
+
 async def test_agent_loop_calls_tool_and_returns_documents():
     model = ScriptedModel(
         [
@@ -201,7 +260,6 @@ async def test_export_tool_pauses_for_confirmation_and_writes_file(tmp_path, mon
                 {
                     "query": "A企业的采购订单",
                     "enterprise": "A企业",
-                    "file_format": "csv",
                 },
                 "call-export-1",
             ),

@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Any
 
 from langchain_core.messages import (
@@ -25,14 +26,18 @@ from ai_agent_search.core.models import (
     ToolTrace,
 )
 from ai_agent_search.tools import build_tools
+from ai_agent_search.tools.order_tools import query_order_by_encoding, query_order_by_id
 
 logger = logging.getLogger(__name__)
+
+_ENCODING_QUERY_PATTERN = re.compile(r"^\d{6,20}$")
+_ORDER_ID_QUERY_PATTERN = re.compile(r"^(?:po|so)-\d+$", re.IGNORECASE)
 
 AGENT_SYSTEM_PROMPT = """你是企业只读订单智能助手，负责查询采购订单、供应订单以及相关审批和供应商信息。
 
 工具使用规则：
 1. 订单事实必须来自工具结果，不得凭空编造订单、编码、企业或审批状态。
-2. 6~20 位纯数字编码查询优先调用 lookup_order_by_encoding。
+2. 纯编码和纯订单 ID 查询会由系统提前走确定性快速路径；复杂问题中包含编码时仍可调用 lookup_order_by_encoding。
 3. 自然语言或条件查询调用 search_orders；已知订单 ID 时可用 get_order_detail。
 4. 如果工具列表中存在 erp_ 开头的 MCP 工具，用它们查询供应商状态或订单审批状态。
 5. 项目只允许查询和导出，不能修改、取消或创建业务订单。
@@ -48,11 +53,80 @@ async def auth_agent(state: AgentState) -> dict:
     return {"auth_passed": True}
 
 
+def detect_fast_path(query: str) -> str | None:
+    """
+    判断查询是否可以绕过 LLM 直接执行。
+
+    当前只处理两类完全确定、无需语义推理的输入：
+    - 6~20 位纯数字：订单编码精确查询；
+    - po-001 / so-001 这类纯订单 ID：订单详情查询。
+
+    返回 "encoding"、"order_id" 或 None。
+    """
+    normalized = query.strip()
+    if _ENCODING_QUERY_PATTERN.fullmatch(normalized):
+        return "encoding"
+    if _ORDER_ID_QUERY_PATTERN.fullmatch(normalized):
+        return "order_id"
+    return None
+
+
 def route_after_auth(state: AgentState) -> str:
-    """鉴权失败立即结束，通过后才进入 Agent 循环。"""
+    """鉴权后分流：失败结束；确定性查询走快速路径；复杂查询进入 LLM Agent。"""
     if not state.get("auth_passed", False):
         return "end"
+    if detect_fast_path(state.get("query", "")):
+        return "fast_path"
     return "agent"
+
+
+def _format_fast_path_answer(documents: list[SearchDocument], description: str) -> str:
+    """确定性查询的固定格式回答，避免为了拼接已知结果调用大模型。"""
+    if not documents:
+        return f"未找到{description}对应的订单。"
+    lines = ["已通过精确查询找到以下订单："]
+    for document in documents:
+        lines.append(
+            f"- {document.name}（订单 ID：{document.doc_id}，编码：{document.encoding}，"
+            f"类型：{document.object_type.value}）：{document.description}"
+        )
+    return "\n".join(lines)
+
+
+async def fast_path_node(state: AgentState) -> dict:
+    """
+    不调用大模型的确定性查询节点。
+
+    该节点直接调用 Elasticsearch 查询函数，并把结果写入消息和
+    direct_documents，后续 API 可以直接返回结构化文档。
+    """
+    query = state.get("query", "").strip()
+    route = detect_fast_path(query)
+
+    try:
+        if route == "encoding":
+            documents = await query_order_by_encoding(query)
+            description = f"编码 {query}"
+        elif route == "order_id":
+            documents = await query_order_by_id(query.lower())
+            description = f"订单 ID {query}"
+        else:
+            documents = []
+            description = f"查询 {query}"
+    except Exception:
+        logger.exception("Fast path query failed")
+        return {
+            "messages": [AIMessage(content="订单查询服务暂时不可用，请稍后重试。")],
+            "execution_mode": "fast_path",
+            "direct_documents": [],
+        }
+
+    answer = _format_fast_path_answer(documents, description)
+    return {
+        "messages": [AIMessage(content=answer)],
+        "execution_mode": "fast_path",
+        "direct_documents": documents,
+    }
 
 
 def create_chat_model() -> ChatOpenAI:
@@ -123,6 +197,7 @@ def compile_agent(
 
     workflow = StateGraph(AgentState)
     workflow.add_node("auth", auth_node)
+    workflow.add_node("fast_path", fast_path_node)
     workflow.add_node("agent", create_agent_node(bound_model))
     workflow.add_node("tools", ToolNode(tools, handle_tool_errors=True))
 
@@ -132,10 +207,12 @@ def compile_agent(
         "auth",
         route_after_auth,
         {
+            "fast_path": "fast_path",
             "agent": "agent",
             "end": END,
         },
     )
+    workflow.add_edge("fast_path", END)
     # Agent 条件边：有 tool_calls 就进入工具节点，否则结束。
     workflow.add_conditional_edges(
         "agent",
@@ -163,6 +240,8 @@ def build_initial_state(query: str, user_id: str, session_id: str) -> AgentState
         "session_id": session_id,
         "auth_passed": False,
         "iterations": 0,
+        "execution_mode": "agent",
+        "direct_documents": [],
         "messages": [HumanMessage(content=query)],
     }
 
@@ -288,11 +367,18 @@ def build_search_response(
                 message=payload.get("message", ""),
             )
 
-    documents = _extract_documents(current_messages)
+    documents = list(state.get("direct_documents", []))
+    seen_ids = {document.doc_id for document in documents}
+    for document in _extract_documents(current_messages):
+        if document.doc_id not in seen_ids:
+            documents.append(document)
+            seen_ids.add(document.doc_id)
+
     resolved_query = query or state.get("query", "")
     return SearchResponse(
         query=resolved_query,
         session_id=session_id,
+        execution_mode=state.get("execution_mode", "agent"),
         status="waiting_user" if interrupts else "completed",
         answer="" if interrupts else _extract_answer(current_messages),
         documents=documents,

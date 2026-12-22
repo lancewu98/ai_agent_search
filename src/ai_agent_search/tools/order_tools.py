@@ -83,6 +83,43 @@ async def search_orders(
     return _serialize_documents(documents, matched_total=matched_total)
 
 
+async def query_order_by_encoding(encoding: str) -> list[SearchDocument]:
+    """
+    按 6~20 位编码直接查询 Elasticsearch。
+
+    这是确定性快速路径的底层函数：不需要模型判断，供编码精确查询和
+    LangChain 工具共同复用。
+    """
+    encoding = encoding.strip()
+    if not encoding.isdigit() or not 6 <= len(encoding) <= 20:
+        return []
+
+    body = {"query": {"term": {"encoding": encoding}}}
+    result = await search(
+        index=f"{settings.elasticsearch.index_prefix}_*",
+        body=body,
+        size=1,
+    )
+    hits = result.get("hits", {}).get("hits", [])
+    return parse_es_hits(hits, "encoding_exact")
+
+
+async def query_order_by_id(order_id: str) -> list[SearchDocument]:
+    """按订单 ID 直接查询详情，供确定性快速路径和工具共同复用。"""
+    order_id = order_id.strip()
+    if not order_id:
+        return []
+
+    body = {"query": {"ids": {"values": [order_id]}}}
+    result = await search(
+        index=f"{settings.elasticsearch.index_prefix}_*",
+        body=body,
+        size=1,
+    )
+    hits = result.get("hits", {}).get("hits", [])
+    return parse_es_hits(hits, "order_detail")
+
+
 @tool
 async def lookup_order_by_encoding(encoding: str) -> str:
     """按 6~20 位订单编码进行精确查询，例如 126325485758。"""
@@ -92,15 +129,7 @@ async def lookup_order_by_encoding(encoding: str) -> str:
             {"documents": [], "error": "订单编码应为 6~20 位纯数字"},
             ensure_ascii=False,
         )
-
-    body = {"query": {"term": {"encoding": encoding}}}
-    result = await search(
-        index=f"{settings.elasticsearch.index_prefix}_*",
-        body=body,
-        size=1,
-    )
-    hits = result.get("hits", {}).get("hits", [])
-    documents = parse_es_hits(hits, "encoding_exact")
+    documents = await query_order_by_encoding(encoding)
     return _serialize_documents(documents)
 
 
@@ -111,14 +140,7 @@ async def get_order_detail(order_id: str) -> str:
     if not order_id:
         return json.dumps({"documents": [], "error": "订单 ID 不能为空"}, ensure_ascii=False)
 
-    body = {"query": {"ids": {"values": [order_id]}}}
-    result = await search(
-        index=f"{settings.elasticsearch.index_prefix}_*",
-        body=body,
-        size=1,
-    )
-    hits = result.get("hits", {}).get("hits", [])
-    documents = parse_es_hits(hits, "order_detail")
+    documents = await query_order_by_id(order_id)
     if not documents:
         return json.dumps(
             {"documents": [], "error": f"未找到订单 {order_id}"},

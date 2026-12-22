@@ -11,6 +11,7 @@
 | 能力 | 实现方式 |
 |---|---|
 | Agent 推理循环 | LangGraph `StateGraph` 中的 `agent ⇄ tools` 循环 |
+| 确定性快速路径 | 纯编码、纯订单 ID 直接查询 ES，不调用大模型 |
 | LLM 工具调用 | 模型通过 Function Calling 选择工具并生成参数 |
 | Agentic RAG | 工具检索订单，模型基于工具返回的文档生成最终回答 |
 | 混合检索 | Elasticsearch 关键词 BM25 + KNN 向量召回，使用 RRF 融合 |
@@ -21,7 +22,7 @@
 | API 服务 | FastAPI 提供搜索、导出确认恢复和健康检查接口 |
 | 测试 | 使用脚本化模型和真实 MCP 子进程验证核心行为 |
 
-它已经不再使用固定的“编码 / 垂直 / 自然语言 / 关键词”四路规则分支，而是一个统一的工具调用 Agent。
+编码和纯订单 ID 查询走确定性快速路径，复杂的自然语言和条件查询进入统一的工具调用 Agent。
 
 ## 2. Agent 工作流
 
@@ -31,7 +32,9 @@
 flowchart TD
     START --> AUTH["auth：鉴权"]
     AUTH -->|"auth_passed=false"| END_NODE["END"]
-    AUTH -->|"auth_passed=true"| AGENT["agent：LLM 决策"]
+    AUTH -->|"纯编码 / 纯订单ID"| FAST["fast_path：直接查询 ES"]
+    AUTH -->|"复杂查询"| AGENT["agent：LLM 决策"]
+    FAST --> END_NODE
     AGENT -->|"有 tool_calls"| TOOLS["tools：ToolNode 执行工具"]
     TOOLS -->|"ToolMessage 观察结果"| AGENT
     AGENT -->|"无 tool_calls：最终回答"| END_NODE
@@ -40,11 +43,13 @@ flowchart TD
 一次请求会经历：
 
 1. 用户请求进入 `auth` 节点。
-2. 鉴权失败直接结束，不进入 Agent；鉴权通过后进入 `agent`。
-3. Agent 把历史消息和工具列表发给大模型。
-4. 如果模型返回 `tool_calls`，`ToolNode` 执行对应工具。
-5. 工具结果以 `ToolMessage` 回到消息中，再进入下一轮 Agent。
+2. 鉴权失败直接结束。
+3. 纯 6~20 位编码或纯订单 ID 进入 `fast_path`，直接查询 Elasticsearch 并结束，不调用大模型。
+4. 其他复杂查询进入 `agent`，Agent 把历史消息和工具列表发给大模型。
+5. 如果模型返回 `tool_calls`，`ToolNode` 执行对应工具，结果以 `ToolMessage` 返回 Agent。
 6. 模型不再请求工具时，输出最终回答并结束。
+
+响应中的 `execution_mode` 会标明本轮执行方式：`fast_path` 表示确定性查询，`agent` 表示进入了大模型工具循环。
 
 这就是典型的 ReAct 风格 Agent 循环：
 
@@ -60,6 +65,8 @@ Agent 共享状态定义在 [state.py](src/ai_agent_search/agents/state.py)：
 | `user_id` / `session_id` | 会话身份和持久化线程标识 |
 | `auth_passed` | 鉴权结果，失败时立即结束 |
 | `iterations` | 本轮 Agent 已执行的推理步数 |
+| `execution_mode` | 本轮使用 `fast_path` 还是 `agent` |
+| `direct_documents` | 快速路径直接查询到的结构化文档 |
 | `messages` | 消息历史，使用 `add_messages` 追加并持久化 |
 
 为了避免 Agent 无限循环：
@@ -78,7 +85,7 @@ Agent 共享状态定义在 [state.py](src/ai_agent_search/agents/state.py)：
 | `search_orders` | 内置 | 关键词 + 向量混合检索订单，可按订单类型和企业过滤 |
 | `lookup_order_by_encoding` | 内置 | 按 6~20 位订单编码精确查询 |
 | `get_order_detail` | 内置 | 根据 `po-001` 等订单 ID 查询详情 |
-| `export_orders` | 内置导出工具 | 查询后询问用户是否导出及导出目录，确认后写出 CSV/JSON 文件 |
+| `export_orders` | 内置导出工具 | 查询后询问用户是否导出及导出目录，确认后写出 CSV 文件 |
 | `erp_get_supplier_status` | MCP | 查询供应商合作状态和交付周期 |
 | `erp_get_approval_status` | MCP | 查询订单审批状态 |
 
@@ -174,7 +181,6 @@ confirmation = interrupt({
     "tool_name": "export_orders",
     "arguments": {
         "query": query,
-        "file_format": file_format,
         "destination": destination,
     },
     "message": "是否导出本次查询结果？可指定导出根目录下的子目录。",
@@ -213,7 +219,6 @@ Agent 恢复、查询订单并生成 CSV 文件
     "arguments": {
       "query": "A企业的采购订单",
       "enterprise": "A企业",
-      "file_format": "csv",
       "destination": ""
     },
     "message": "是否导出本次查询结果？可指定导出根目录下的子目录，例如 reports/2026；拒绝则不会生成文件。"
@@ -231,7 +236,7 @@ curl -X POST http://localhost:8000/search/resume -H "Content-Type: application/j
 
 导出安全规则：
 
-- 文件格式支持 CSV 和 JSON。
+- 导出格式固定为 CSV。
 - 默认导出根目录由 `EXPORT_ROOT` 配置，默认值为项目下的 `exports/`。
 - 用户只能指定导出根目录内的子目录，系统会阻止 `../` 等目录穿越。
 - 用户选择不导出时，不创建任何文件。
@@ -279,7 +284,7 @@ MCPToolManager 初始化会话并 list_tools
 |---|---|
 | `agent` 节点 | 理解目标、选择工具、生成工具参数、观察工具结果并生成最终 RAG 回答 |
 
-不再存在独立的 NL2DSL 节点或单独的 RAG 总结节点，因为工具调用和知识增强回答已经统一在 Agent 循环中完成。
+纯编码和纯订单 ID 查询在 `fast_path` 中直接执行，不经过大模型。其余复杂查询才进入 `agent` 节点。项目中不再存在独立的 NL2DSL 节点或单独的 RAG 总结节点。
 
 以下部分不使用生成式大模型：
 
@@ -311,7 +316,7 @@ ai_agent_search/
 │   │   └── graph.py                    # Agent 图、循环、记忆、HITL 和响应构建
 │   ├── tools/
 │   │   ├── order_tools.py              # 混合搜索、编码查询、订单详情
-│   │   └── export_tools.py             # 导出确认与 CSV/JSON 文件生成
+│   │   └── export_tools.py             # 导出确认与 CSV 文件生成
 │   ├── mcp/
 │   │   ├── mcp_tools.py                # MCP 客户端和 LangChain 工具适配
 │   │   └── erp_server.py               # 本地模拟 ERP MCP Server
@@ -439,6 +444,8 @@ curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d
 curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d '{"query":"126325485758","user_id":"u-001","session_id":"s-002"}'
 ```
 
+该请求会返回 `execution_mode="fast_path"`，直接查询 Elasticsearch，不调用大模型。
+
 ### 12.2 多轮会话记忆
 
 使用相同的 `user_id` 和 `session_id` 连续调用：
@@ -477,7 +484,7 @@ curl -X POST http://localhost:8000/search -H "Content-Type: application/json" -d
 curl -X POST http://localhost:8000/search/resume -H "Content-Type: application/json" -d '{"user_id":"u-001","session_id":"s-export","confirmed":true,"destination":"reports/2026","comment":"确认导出"}'
 ```
 
-第三步：Agent 恢复执行，在 `EXPORT_ROOT/reports/2026` 下生成 CSV 或 JSON 文件，并返回导出路径和订单数量。业务订单数据保持不变。
+第三步：Agent 恢复执行，在 `EXPORT_ROOT/reports/2026` 下生成 CSV 文件，并返回导出路径和订单数量。业务订单数据保持不变。
 
 ### 12.5 命令行使用
 
@@ -499,6 +506,7 @@ python3 -m ruff check src tests
 测试覆盖：
 
 - 鉴权失败时 Agent 不执行。
+- 纯编码和纯订单 ID 查询走确定性快速路径，不调用大模型。
 - Agent 调用工具后生成回答并返回文档证据。
 - 相同会话可以读取历史消息，不同会话相互隔离。
 - Agent 达到最大推理步数后自动停止。
@@ -511,7 +519,7 @@ python3 -m ruff check src tests
 
 当前项目为了学习 Agent 核心机制，做了这些取舍：
 
-- 所有查询统一进入 LLM Agent，包括编码查询。生产环境可以对高频精确查询增加确定性快速路径，进一步降低成本。
+- 当前确定性快速路径覆盖纯编码和纯订单 ID，其余复杂查询进入 LLM Agent；可以继续扩展其他不需要语义推理的高频查询。
 - 鉴权节点当前恒返回通过。生产环境应接入 JWT、SSO 或权限中心，并在 FastAPI 依赖或网关层返回 401/403，不能直接信任请求体里的 `user_id`。
 - 会话记忆使用 `InMemorySaver`。生产环境应使用 PostgreSQL、Redis 或 MongoDB Checkpointer。
 - 项目严格只读，不提供修改业务订单的工具；导出文件只允许写入 EXPORT_ROOT 指定目录。生产环境如要扩展写操作，应单独设计权限、审批、幂等和审计。

@@ -64,6 +64,8 @@ class SearchResponse(BaseModel):
     """Agent 查询响应，包含回答、文档证据、工具轨迹和待用户确认信息。"""
     query: str
     session_id: str
+    # fast_path 表示未调用 LLM；agent 表示走了工具循环。
+    execution_mode: Literal["agent", "fast_path"] = "agent"
     status: Literal["completed", "waiting_user"] = "completed"
     answer: str = ""
     documents: list[SearchDocument] = Field(default_factory=list)

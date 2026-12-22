@@ -62,22 +62,16 @@ def _write_csv(path: Path, documents: list[SearchDocument]) -> None:
             )
 
 
-def _write_json(path: Path, documents: list[SearchDocument]) -> None:
-    payload = [document.model_dump(mode="json") for document in documents]
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
 @tool
 async def export_orders(
     query: str,
     object_type: Literal["purchase_order", "supply_order"] | None = None,
     enterprise: str | None = None,
-    file_format: Literal["csv", "json"] = "csv",
     destination: str = "",
     top_k: int = 20,
 ) -> str:
     """
-    在用户确认后把查询到的订单导出为 CSV 或 JSON 文件。
+    在用户确认后把查询到的订单导出为 CSV 文件。
 
     该工具只生成导出文件，不修改业务订单数据。调用后会暂停并询问用户是否导出，
     以及导出到导出根目录下的哪个子目录；用户拒绝时不会写入任何文件。
@@ -90,7 +84,6 @@ async def export_orders(
                 "query": query,
                 "object_type": object_type,
                 "enterprise": enterprise,
-                "file_format": file_format,
                 "destination": destination,
                 "top_k": top_k,
             },
@@ -139,11 +132,8 @@ async def export_orders(
         )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    file_path = export_dir / f"orders_{timestamp}_{uuid4().hex[:6]}.{file_format}"
-    if file_format == "csv":
-        _write_csv(file_path, documents)
-    else:
-        _write_json(file_path, documents)
+    file_path = export_dir / f"orders_{timestamp}_{uuid4().hex[:6]}.csv"
+    _write_csv(file_path, documents)
 
     return json.dumps(
         {
