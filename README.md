@@ -107,7 +107,7 @@ ai_agent_search/
 
 ## 5. 工作流与 Agent 协作
 
-### 5.1 工作流 DAG
+### 5.1 工作流 DAG（当前实现）
 
 工作流定义在 [graph.py](src/ai_agent_search/agents/graph.py)，核心结构如下：
 
@@ -127,7 +127,34 @@ flowchart TD
     RAG --> END_NODE
 ```
 
-所有搜索分支共享固定入口和出口：`START → auth → intent_recognition → 四选一搜索 → rag_answer → END`。鉴权结果由条件路由函数检查；当前 `auth` 是恒通过的占位实现，因此实际请求都会进入后续流程。
+所有搜索分支共享固定入口和出口：`START → auth → intent_recognition → 四选一搜索 → rag_answer → END`。当前 `auth` 是恒通过的占位实现，鉴权结果仍由意图识别后的条件路由函数检查。
+
+#### 鉴权短路设计建议
+
+接入真实鉴权后，推荐把鉴权失败判断前移到 `auth` 节点之后，让失败请求直接进入 `END`，避免继续执行意图识别、缓存读写或后续模型调用：
+
+```python
+def route_after_auth(state: SearchState) -> str:
+    if state.get("auth_passed", False):
+        return "intent_recognition"
+    return "end"
+```
+
+对应的图边应改成：
+
+```python
+workflow.add_edge(START, "auth")
+workflow.add_conditional_edges(
+    "auth",
+    route_after_auth,
+    {
+        "intent_recognition": "intent_recognition",
+        "end": END,
+    },
+)
+```
+
+这样 `route_after_auth` 负责鉴权短路，`dispatch_by_query_type` 负责按查询类型分发，职责更清晰。当前代码尚未应用这项调整，因此上方 DAG 仍展示现有实现。
 
 LangGraph 的价值主要有三点：
 
@@ -167,7 +194,7 @@ LangGraph 的价值主要有三点：
 | `查询A企业的采购订单` | 自然语言搜索 | 命中“查询”，同时保留“采购”对象类型过滤 |
 | `1440 基体` | 关键词兜底 | 未命中编码、垂直关键词或自然语言触发词 |
 
-路由函数 `dispatch_by_query_type` 位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py)。它检查 `auth_passed`，再根据 `query_type` 选择对应的搜索节点。
+路由函数 `dispatch_by_query_type` 位于 [coordinator.py](src/ai_agent_search/agents/coordinator.py)。当前实现中它先检查 `auth_passed`，再根据 `query_type` 选择对应的搜索节点；推荐的鉴权短路调整见 5.1 节。
 
 ### 5.4 节点协作关系
 
@@ -479,7 +506,8 @@ curl -X POST http://localhost:8000/search \
 
 阅读或运行当前版本时，需要留意以下实现细节：
 
-- 鉴权节点恒返回通过，尚未接入 SSO 或权限中心；图中的鉴权检查发生在意图识别之后。
+- 鉴权节点恒返回通过，尚未接入 SSO 或权限中心；当前鉴权短路位于意图识别后的 `dispatch_by_query_type` 中。接入真实鉴权后，建议按 5.1 节把判断前移到 `auth` 后的条件边。
+- 对 HTTP 入口，认证失败应在 FastAPI 依赖或网关层返回 `401/403`；图内 `auth` 节点适合作为工作流内部的权限校验或统一兜底。不要直接信任请求体中的 `user_id`。
 - 意图识别完全依靠规则，不调用大模型。
 - RAG 节点不改变排序结果；只要存在最终文档，当前流程就会调用大模型生成回答。
 - 意图缓存只在垂直搜索分支写入，未真正跳过识别步骤；Redis 配置目前是预留项。
