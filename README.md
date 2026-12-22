@@ -11,7 +11,7 @@
 | 能力 | 实现方式 |
 |---|---|
 | Agent 推理循环 | LangGraph `StateGraph` 中的 `agent ⇄ tools` 循环 |
-| 确定性快速路径 | 纯编码、纯订单 ID 直接查询 ES，不调用大模型 |
+| 确定性快速路径 | 纯编码查询直接查询 ES，不调用大模型 |
 | LLM 工具调用 | 模型通过 Function Calling 选择工具并生成参数 |
 | Agentic RAG | 工具检索订单，模型基于工具返回的文档生成最终回答 |
 | 混合检索 | Elasticsearch 关键词 BM25 + KNN 向量召回，使用 RRF 融合 |
@@ -22,7 +22,7 @@
 | API 服务 | FastAPI 提供搜索、导出确认恢复和健康检查接口 |
 | 测试 | 使用脚本化模型和真实 MCP 子进程验证核心行为 |
 
-编码和纯订单 ID 查询走确定性快速路径，复杂的自然语言和条件查询进入统一的工具调用 Agent。
+纯编码查询走确定性快速路径，复杂的自然语言和条件查询进入统一的工具调用 Agent。
 
 ## 2. Agent 工作流
 
@@ -32,7 +32,7 @@
 flowchart TD
     START --> AUTH["auth：鉴权"]
     AUTH -->|"auth_passed=false"| END_NODE["END"]
-    AUTH -->|"纯编码 / 纯订单ID"| FAST["fast_path：直接查询 ES"]
+    AUTH -->|"纯编码"| FAST["fast_path：直接查询 ES"]
     AUTH -->|"复杂查询"| AGENT["agent：LLM 决策"]
     FAST --> END_NODE
     AGENT -->|"有 tool_calls"| TOOLS["tools：ToolNode 执行工具"]
@@ -44,12 +44,12 @@ flowchart TD
 
 1. 用户请求进入 `auth` 节点。
 2. 鉴权失败直接结束。
-3. 纯 6~20 位编码或纯订单 ID 进入 `fast_path`，直接查询 Elasticsearch 并结束，不调用大模型。
+3. 纯 6~20 位编码进入 `fast_path`，直接查询 Elasticsearch 并结束，不调用大模型。
 4. 其他复杂查询进入 `agent`，Agent 把历史消息和工具列表发给大模型。
 5. 如果模型返回 `tool_calls`，`ToolNode` 执行对应工具，结果以 `ToolMessage` 返回 Agent。
 6. 模型不再请求工具时，输出最终回答并结束。
 
-响应中的 `execution_mode` 会标明本轮执行方式：`fast_path` 表示确定性查询，`agent` 表示进入了大模型工具循环。
+响应中的 `execution_mode` 会标明本轮执行方式：`fast_path` 表示确定性编码查询，`agent` 表示进入了大模型工具循环。纯订单 ID（如 `po-001`）仍会进入 Agent，由 `get_order_detail` 工具处理。
 
 这就是典型的 ReAct 风格 Agent 循环：
 
@@ -284,7 +284,7 @@ MCPToolManager 初始化会话并 list_tools
 |---|---|
 | `agent` 节点 | 理解目标、选择工具、生成工具参数、观察工具结果并生成最终 RAG 回答 |
 
-纯编码和纯订单 ID 查询在 `fast_path` 中直接执行，不经过大模型。其余复杂查询才进入 `agent` 节点。项目中不再存在独立的 NL2DSL 节点或单独的 RAG 总结节点。
+纯编码查询在 `fast_path` 中直接执行，不经过大模型。其余查询（包括 `po-001` 这类订单 ID 查询）进入 `agent` 节点。项目中不再存在独立的 NL2DSL 节点或单独的 RAG 总结节点。
 
 以下部分不使用生成式大模型：
 
@@ -506,7 +506,7 @@ python3 -m ruff check src tests
 测试覆盖：
 
 - 鉴权失败时 Agent 不执行。
-- 纯编码和纯订单 ID 查询走确定性快速路径，不调用大模型。
+- 纯编码查询走确定性快速路径，不调用大模型；纯订单 ID 查询仍进入 Agent。
 - Agent 调用工具后生成回答并返回文档证据。
 - 相同会话可以读取历史消息，不同会话相互隔离。
 - Agent 达到最大推理步数后自动停止。
@@ -519,7 +519,7 @@ python3 -m ruff check src tests
 
 当前项目为了学习 Agent 核心机制，做了这些取舍：
 
-- 当前确定性快速路径覆盖纯编码和纯订单 ID，其余复杂查询进入 LLM Agent；可以继续扩展其他不需要语义推理的高频查询。
+- 当前确定性快速路径只覆盖纯编码查询，其余查询进入 LLM Agent。
 - 鉴权节点当前恒返回通过。生产环境应接入 JWT、SSO 或权限中心，并在 FastAPI 依赖或网关层返回 401/403，不能直接信任请求体里的 `user_id`。
 - 会话记忆使用 `InMemorySaver`。生产环境应使用 PostgreSQL、Redis 或 MongoDB Checkpointer。
 - 项目严格只读，不提供修改业务订单的工具；导出文件只允许写入 EXPORT_ROOT 指定目录。生产环境如要扩展写操作，应单独设计权限、审批、幂等和审计。

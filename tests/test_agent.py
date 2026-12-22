@@ -147,20 +147,13 @@ async def test_encoding_query_uses_fast_path_without_llm(monkeypatch):
     assert "126325485758" in response.answer
 
 
-async def test_order_id_query_uses_fast_path_without_llm(monkeypatch):
-    async def fake_query_order_by_id(order_id):
-        return [
-            SearchDocument(
-                doc_id=order_id,
-                name="采购订单202608241349",
-                encoding="126325483658",
-                description="A企业的钢铁基体采购订单",
-                object_type="purchase_order",
-            )
+async def test_order_id_query_enters_agent_instead_of_fast_path():
+    model = ScriptedModel(
+        [
+            _tool_call("lookup_order", {"order_id": "po-001"}, "call-order-id"),
+            AIMessage(content="已通过 Agent 找到采购订单 po-001。"),
         ]
-
-    monkeypatch.setattr(graph_module, "query_order_by_id", fake_query_order_by_id)
-    model = ScriptedModel([])
+    )
     graph = compile_agent(
         model=model,
         tools=[lookup_order],
@@ -170,8 +163,8 @@ async def test_order_id_query_uses_fast_path_without_llm(monkeypatch):
     output, _ = await run_agent_turn(graph, "po-001", "u1", "s-order-id")
     response = build_search_response(output, "po-001", "s-order-id")
 
-    assert model.calls == []
-    assert response.execution_mode == "fast_path"
+    assert len(model.calls) == 2
+    assert response.execution_mode == "agent"
     assert response.documents[0].doc_id == "po-001"
     assert "po-001" in response.answer
 
